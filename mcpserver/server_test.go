@@ -79,7 +79,7 @@ func startTestSession(t *testing.T) (*mcp.ClientSession, func()) {
 	}, nil)
 
 	serverTransport, clientTransport := mcp.NewInMemoryTransports()
-	srvSession, err := srv.Connect(ctx, serverTransport, nil)
+	srvSession, err := srv.Connect(ctx, SkillsTransport(serverTransport), nil)
 	if err != nil {
 		t.Fatalf("server connect: %v", err)
 	}
@@ -160,7 +160,7 @@ func TestServerDiscoveryAndSkills(t *testing.T) {
 	for _, r := range resourcesRes.Resources {
 		resourceURIs[r.URI] = true
 	}
-	wantURI := "swiftpreview://skills/preview-rules"
+	wantURI := "skill://preview-rules/SKILL.md"
 	if !resourceURIs[wantURI] {
 		t.Errorf("missing resource %q in ListResources", wantURI)
 	}
@@ -169,11 +169,11 @@ func TestServerDiscoveryAndSkills(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadResource(%s): %v", wantURI, err)
 	}
-	wantContent, err := skills.Read("preview-rules")
+	wantFile, err := skills.ReadFile("preview-rules", "SKILL.md")
 	if err != nil {
-		t.Fatalf("skills.Read: %v", err)
+		t.Fatalf("skills.ReadFile: %v", err)
 	}
-	if len(readRes.Contents) != 1 || readRes.Contents[0].Text != wantContent {
+	if len(readRes.Contents) != 1 || readRes.Contents[0].Text != string(wantFile) {
 		t.Fatalf("ReadResource(%s) content mismatch", wantURI)
 	}
 	if readRes.Contents[0].MIMEType != "text/markdown" {
@@ -201,6 +201,10 @@ func TestServerDiscoveryAndSkills(t *testing.T) {
 	}
 	if getSkillRes.IsError {
 		t.Fatalf("get_skill returned tool error: %+v", getSkillRes.Content)
+	}
+	wantContent, err := skills.Read("preview-rules")
+	if err != nil {
+		t.Fatalf("skills.Read: %v", err)
 	}
 	var gotSkill GetSkillOutput
 	unmarshalTextContent(t, getSkillRes, &gotSkill)

@@ -1,3 +1,8 @@
+---
+name: rapid-preview-workflow
+description: "The edit, render, inspect loop for iterating on SwiftUI views with the swiftpreview MCP tools (edit_and_render, render_preview, render_all_previews), plus a visual inspection checklist. Use when starting UI work on a .swift file with swiftpreview, or when deciding which tool to call next."
+---
+
 # Rapid Visual Iteration Workflow with swiftpreview
 
 `swiftpreview` lets agents iterate on SwiftUI views and charts in ~1 second per cycle without Xcode: edit Swift source, render PNG snapshots via MCP, visually inspect the image, and refine.

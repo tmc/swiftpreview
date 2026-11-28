@@ -1,3 +1,8 @@
+---
+name: swift-conventions
+description: "Swift 6 and SwiftUI coding conventions: platform-appropriate APIs, state and observation, typography and SF Symbols, composition, concurrency, and code hygiene. Use when writing or reviewing SwiftUI view code, or when choosing between @State, @Observable, and bindings."
+---
+
 # Swift 6 and SwiftUI Conventions
 
 ## Platform awareness

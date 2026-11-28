@@ -107,7 +107,7 @@ func runMCP(args []string) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runErr = srv.Run(ctx, &mcp.StdioTransport{})
+			runErr = srv.Run(ctx, mcpserver.SkillsTransport(&mcp.StdioTransport{}))
 			disp.Stop()
 		}()
 
@@ -143,7 +143,7 @@ func runMCPWithWindow(cacheDir string, dark bool, initialFiles []string) {
 		defer cancel()
 
 		go func() {
-			if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+			if err := srv.Run(ctx, mcpserver.SkillsTransport(&mcp.StdioTransport{})); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("swiftpreview mcp: %v", err)
 			}
 			cancel()
@@ -369,15 +369,12 @@ func runSkills(args []string) error {
 		}
 		return tw.Flush()
 	}
-	name := strings.TrimSpace(args[0])
-	content, err := skills.Read(name)
+	sk, ok := skills.Lookup(args[0])
+	if !ok {
+		return fmt.Errorf("unknown skill %q", args[0])
+	}
+	content, err := skills.Read(sk.Name)
 	if err != nil {
-		if dashed := strings.ReplaceAll(name, "_", "-"); dashed != name {
-			if c2, err2 := skills.Read(dashed); err2 == nil {
-				fmt.Println(c2)
-				return nil
-			}
-		}
 		return err
 	}
 	fmt.Println(content)

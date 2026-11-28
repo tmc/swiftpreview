@@ -1,3 +1,8 @@
+---
+name: preview-rules
+description: "Rules for writing SwiftUI #Preview blocks that swiftpreview can compile and render: macro syntax, framing and sizing for crisp PNGs, light and dark variants, wrapping, and mock data. Use when adding or editing a #Preview, or when a preview fails to compile, is missing from list_previews, or renders clipped or blank."
+---
+
 # SwiftUI Preview Rules for swiftpreview
 
 ## Macro syntax

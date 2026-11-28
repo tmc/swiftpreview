@@ -61,11 +61,14 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 
 ## Baked-in Skills
 
-All markdown skills in `skills/` are embedded in the binary and exposed three ways over MCP:
+Each skill in `skills/` is a directory holding a `SKILL.md` with YAML frontmatter (`name`, `description`), in the Agent Skills format. All of them are embedded in the binary and exposed over MCP:
 
-1. **MCP Prompts**: Registered with underscores (for example `preview_rules`, `swift_conventions`, `swift_charts_design`).
-2. **MCP Resources**: Registered as `swiftpreview://skills/<name>` (`text/markdown`).
-3. **MCP Tools**: Accessible via `list_skills` and `get_skill`.
+1. **MCP Skills extension** (`io.modelcontextprotocol/skills`): declared in the server capabilities, with `skills/list` and `skills/get` returning each skill's frontmatter and a sha256 file manifest. Clients that support the extension load skills on demand.
+2. **MCP Resources**: every skill file as `skill://<name>/<file>` (`text/markdown`), for example `skill://preview-rules/SKILL.md`.
+3. **MCP Prompts**: registered with underscores (for example `preview_rules`, `swift_conventions`, `swift_charts_design`).
+4. **MCP Tools**: `list_skills` and `get_skill`.
+
+The go-sdk rejects methods it does not know, so `skills/list` and `skills/get` are answered by `mcpserver.SkillsTransport`, which wraps the stdio transport.
 
 ## Examples
 

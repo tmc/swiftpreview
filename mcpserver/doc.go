@@ -6,7 +6,8 @@
 //   - Preview tools: list_previews, render_preview, render_all_previews, and
 //     edit_and_render (atomic edit, compile, and PNG render in one call).
 //   - Embedded guidance from [github.com/tmc/swiftpreview/skills] wired as
-//     MCP prompts, MCP resources (swiftpreview://skills/<name>), and MCP tools
+//     the MCP Skills extension, MCP prompts, MCP resources
+//     (skill://<name>/SKILL.md), and MCP tools
 //     (list_skills, get_skill).
 //
 // On macOS, swiftui.RenderPNG must execute on the main OS thread. Pass a
