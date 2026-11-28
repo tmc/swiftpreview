@@ -25,8 +25,17 @@ swiftpreview show examples/charts/WeatherAndStocksCharts.swift
 swiftpreview list examples/charts/*.swift
 swiftpreview list -json examples/charts/*.swift
 
-# Render all #Preview blocks to PNGs (or pass -window to open the interactive window)
+# Render all #Preview blocks to PNGs (defaults to hosting renderer with Display-P3)
 swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark examples/charts/*.swift
+
+# Render a single #Preview auto-fitted to its intrinsic size with cached shared deps
+swiftpreview render -name "Primary Card" -fit -out-file /tmp/card.png -dep DesignTokens.swift -jobs 4 -json Card.swift
+
+# Control a running `swiftpreview show` window over IPC
+swiftpreview ctl select 1
+swiftpreview ctl scheme light
+swiftpreview ctl reload
+swiftpreview ctl screenshot /tmp/live.png
 
 # List or print baked-in skills
 swiftpreview skills
@@ -52,13 +61,15 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 
 | Tool | Description |
 | --- | --- |
-| `list_previews` | Compile `.swift` files and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
-| `render_preview` | Compile and render one `#Preview` to PNG, returning JSON metadata and inline `image/png` content (optional `show_window: true`). |
-| `render_all_previews` | Compile once and render every `#Preview` in the file set to PNGs in `out_dir`. |
-| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`), compile (returning full `swiftc` diagnostics on failure), and return the rendered PNG in a single round-trip (optional `show_window: true`). |
+| `list_previews` | Compile `.swift` files (with optional `dep_files` and `jobs`) and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
+| `render_preview` | Compile and render one `#Preview` to PNG (defaults to `renderer: "hosting"` and `color_space: "p3"`; supports `fit`, `at`, `dep_files`, `jobs`, `show_window`), returning JSON metadata (including `color_space` and `visual_lint`) and inline `image/png` content. |
+| `render_all_previews` | Compile once and render every `#Preview` in the file set to PNGs in `out_dir` with `color_space` and `visual_lint` per preview. |
+| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`), compile (returning full `swiftc` diagnostics on failure), and return the rendered PNG and `visual_lint` in a single round-trip. |
 | `show_preview` | Compile and display (or hot-patch in place preserving `@State`) a `#Preview` in the live macOS window (`swiftpreview mcp -window`). |
 | `list_skills` | List all embedded SwiftUI/Swift/Charts skill guides. |
 | `get_skill` | Read the full markdown content of an embedded skill by name. |
+
+Headless MCP compilation, `#Preview` discovery, and offscreen PNG rendering run in crash-isolated worker subprocesses so Swift runtime traps return structured tool errors without terminating the MCP server.
 
 ### Accessibility tools for the live window
 

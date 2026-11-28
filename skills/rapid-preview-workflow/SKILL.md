@@ -20,12 +20,22 @@ description: "The edit, render, inspect loop for iterating on SwiftUI views with
 
 | Tool | When to use |
 | --- | --- |
-| `list_previews` | Enumerate `#Preview` blocks (names and indices) discovered in a Swift file. |
-| `render_preview` | Compile and render a single `#Preview` to PNG; returns the image path and any compiler diagnostics. |
+| `list_previews` | Enumerate `#Preview` blocks (names and indices) discovered in a Swift file. Accepts optional `dep_files` and `jobs`. |
+| `render_preview` | Compile and render a single `#Preview` to PNG; returns metadata (`color_space`, `visual_lint`), the image path, inline PNG, and any compiler diagnostics. |
 | `render_all_previews` | Render every `#Preview` in a file in one call — ideal for verifying Light and Dark appearances or multiple states together. |
 | `edit_and_render` | Apply a targeted edit to a Swift file and immediately re-render the chosen preview in a single cycle. |
 | `get_skill` | Read a built-in skill document (`preview-rules`, `swift-conventions`, `swift-charts-design`, `rapid-preview-workflow`). |
 | `show_preview` | Display or switch the `#Preview` in the live window (`swiftpreview mcp -window`), hot-patching in place to keep `@State`. |
+
+### Render & build options
+
+- **`renderer`**: defaults to `"hosting"` (offscreen `NSHostingController` / `NSWindow`), which renders native AppKit controls (`Toggle`, `TextField`, `Slider`, `Picker`, `ScrollView`) faithfully. Pass `"imagerenderer"` to opt into SwiftUI `ImageRenderer`.
+- **`fit`**: set `fit: true` to size each PNG to the view's intrinsic `fittingSize` instead of a fixed `width`/`height`.
+- **`color_space`**: defaults to `"p3"` (Display-P3 ICC profile); pass `"srgb"` to export sRGB. Output JSON includes `color_space`.
+- **`at`**: optional settle/animation wait duration before capture (e.g. `"0.5s"`).
+- **`dep_files` & `jobs`**: pass shared token/model `.swift` files via `dep_files` so their compiled `.o` artifacts are cached separately for fast incremental rebuilds; set `jobs` to cap `swift-frontend` thread count under parallel swarms.
+- **`visual_lint`**: `render_preview`, `edit_and_render`, and `render_all_previews` automatically report `visual_lint` (`blank_frame`, `placeholder_pixels`, `warnings`) to catch blank frames or `ImageRenderer` placeholders before spending a vision turn.
+- **CLI parity & live control**: `swiftpreview render` supports `-index`, `-name`, `-out-file`, `-renderer`, `-fit`, `-color-space`, `-at`, `-dep`, `-jobs`, and `-json`; `swiftpreview ctl` controls a running `swiftpreview show` window (`select`, `scheme`, `reload`, `screenshot`).
 
 ## Interactive testing in the live window
 
