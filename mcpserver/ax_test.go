@@ -94,15 +94,33 @@ func TestServerAXTools(t *testing.T) {
 	}
 }
 
-func TestAXMainThread(t *testing.T) {
+func TestAXScopeAndMainThread(t *testing.T) {
 	errNoApp := errors.New("no app")
+	runs := func(calls *int) func(func()) error {
+		return func(fn func()) error { *calls++; fn(); return nil }
+	}
 	tests := []struct {
 		name     string
 		tool     string
+		args     map[string]any
 		main     func(calls *int) func(func()) error
 		wantCall int
 		wantText string // substring of an error result, or "" to skip
 	}{
+		{
+			name:     "other app rejected",
+			tool:     "ax_window_click",
+			args:     map[string]any{"app": "Terminal", "x": 1, "y": 1},
+			main:     runs,
+			wantText: "not allowed",
+		},
+		{
+			name:     "other pid rejected",
+			tool:     "ax_tree",
+			args:     map[string]any{"app": "1"},
+			main:     runs,
+			wantText: "not allowed",
+		},
 		{
 			name:     "no main thread",
 			tool:     "ax_window_raise",
@@ -118,19 +136,19 @@ func TestAXMainThread(t *testing.T) {
 			wantText: "no app",
 		},
 		{
-			name: "action tool hops",
-			tool: "ax_perform_action",
-			main: func(calls *int) func(func()) error {
-				return func(fn func()) error { *calls++; fn(); return nil }
-			},
+			// The test process has no window to raise, so the action
+			// is refused before it runs.
+			name:     "acting tool raises first",
+			tool:     "ax_perform_action",
+			args:     map[string]any{"contains": "x", "action": "AXPress"},
+			main:     runs,
 			wantCall: 1,
+			wantText: "raise preview window first",
 		},
 		{
-			name: "read tool stays",
-			tool: "ax_focus",
-			main: func(calls *int) func(func()) error {
-				return func(fn func()) error { *calls++; fn(); return nil }
-			},
+			name:     "read tool stays off main",
+			tool:     "ax_focus",
+			main:     runs,
 			wantCall: 0,
 		},
 	}
@@ -156,12 +174,7 @@ func TestAXMainThread(t *testing.T) {
 			}
 			defer cs.Close()
 
-			// App "0" matches no process, so the tools fail without
-			// touching any real window.
-			res, err := cs.CallTool(ctx, &mcp.CallToolParams{
-				Name:      tt.tool,
-				Arguments: map[string]any{"app": "0", "contains": "x", "action": "AXPress"},
-			})
+			res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: tt.tool, Arguments: tt.args})
 			if err != nil {
 				t.Fatalf("CallTool(%s): %v", tt.tool, err)
 			}
@@ -169,16 +182,35 @@ func TestAXMainThread(t *testing.T) {
 				t.Errorf("MainThread calls = %d, want %d", calls, tt.wantCall)
 			}
 			if tt.wantText != "" {
-				var text string
-				for _, c := range res.Content {
-					if tc, ok := c.(*mcp.TextContent); ok {
-						text += tc.Text
-					}
-				}
-				if !res.IsError || !strings.Contains(text, tt.wantText) {
+				if text := resultText(res); !res.IsError || !strings.Contains(text, tt.wantText) {
 					t.Errorf("result = %v %q, want error containing %q", res.IsError, text, tt.wantText)
 				}
 			}
 		})
+	}
+}
+
+func TestSelfApp(t *testing.T) {
+	const pid = "4242"
+	tests := []struct {
+		app  any
+		want bool
+	}{
+		{"", true},
+		{"4242", true},
+		{" 4242 ", true},
+		{float64(4242), true},
+		{"swiftpreview", true},
+		{"SwiftPreview", true},
+		{"4243", false},
+		{"Terminal", false},
+		{float64(1), false},
+		{true, false},
+		{nil, false},
+	}
+	for _, tt := range tests {
+		if got := selfApp(tt.app, pid); got != tt.want {
+			t.Errorf("selfApp(%#v) = %v, want %v", tt.app, got, tt.want)
+		}
 	}
 }

@@ -64,7 +64,7 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 
 With `swiftpreview mcp -window`, the server also registers a subset of the [axmcp](https://github.com/tmc/axmcp) accessibility tools so an agent can click, hover, drag, type into, read, and capture the live preview, for example to check that a button toggles `@State` or that a chart shows a tooltip on hover. Pass `-ax=false` to leave them out.
 
-The preview window belongs to the `swiftpreview` process, so every `ax_*` call targets it with `app` set to the server's PID (the server instructions include it). Set `window: "swiftpreview"` to scope a lookup to the preview window.
+The `ax_*` tools are confined to the preview window. The server sets each call's `app` to its own process and rejects any other app, and it raises the window before any tool that clicks, types, drags, hovers, or scrolls, so real pointer events cannot land on another app's window. Pointer tools still move the real mouse pointer.
 
 | Purpose | Tools |
 | --- | --- |
@@ -74,7 +74,7 @@ The preview window belongs to the `swiftpreview` process, so every `ax_*` call t
 | Read text | `ax_ocr`, `ax_ocr_diff`, `ax_ocr_click`, `ax_ocr_hover` |
 | Capture | `ax_screenshot`, `ax_appshot` |
 
-Not registered: app enumeration and pipelines (`ax_apps`, `ax_pipe`), menus and key combinations that could quit or close the server's window (`ax_menu`, `ax_menu_read`, `ax_keystroke`), window move, close, and minimize (`ax_window_move`, `ax_window_action`), and zoom gestures (`ax_zoom`, `ax_pinch`). The registered tools still accept any `app`, so they are not confined to the preview window; target it by PID rather than by name, since a name lookup falls back to matching window titles and could pick a terminal or editor window titled `swiftpreview`.
+Not registered: app enumeration and pipelines (`ax_apps`, `ax_pipe`), menus and key combinations that could quit or close the server's window (`ax_menu`, `ax_menu_read`, `ax_keystroke`), window move, close, and minimize (`ax_window_move`, `ax_window_action`), and zoom gestures (`ax_zoom`, `ax_pinch`). `ax_action_screenshot` and `ax_ocr_action_diff` are also left out, because their actions must run on the main thread, which would then be blocked while they wait to capture.
 
 The tools need Accessibility permission (System Settings > Privacy & Security > Accessibility) for the app that launches `swiftpreview`, such as your terminal or MCP client. Screenshots and OCR also need Screen Recording permission.
 

@@ -31,7 +31,7 @@ description: "The edit, render, inspect loop for iterating on SwiftUI views with
 
 A PNG shows one frame. To check behavior (a button toggles state, a hover shows a chart tooltip, a drag moves a selection), run `swiftpreview mcp -window` and drive the live preview with the `ax_*` accessibility tools.
 
-The window belongs to the swiftpreview server process. Pass `app` as the server's PID (given in the server instructions) to every `ax_*` call, and `window: "swiftpreview"` to scope lookups to the preview window.
+The `ax_*` tools are confined to the preview window: the server sets `app` to its own process and rejects any other app, so you can leave `app` out. Before any tool that clicks, types, drags, hovers, or scrolls, the server raises the window so pointer events land on it.
 
 1. **Show the preview**: call `show_preview` or `edit_and_render` so the window shows the preview under test.
 2. **Read the structure**: call `ax_tree` or `ax_snapshot` to see roles, labels, and frames; `ax_find` locates one element. Add `.accessibilityLabel` or `.accessibilityIdentifier` to views that are hard to find.
@@ -39,7 +39,7 @@ The window belongs to the swiftpreview server process. Pass `app` as the server'
    - by element: `ax_click`, `ax_double_click`, `ax_type`, `ax_set_value`, `ax_perform_action`, `ax_scroll`, `ax_drag`;
    - by point in the window (charts, canvases, custom gestures): `ax_window_click`, `ax_window_hover`, `ax_window_drag`, `ax_window_drag_path`;
    - by visible text: `ax_ocr_click`, `ax_ocr_hover`.
-4. **Verify**: `ax_ocr` reads rendered text (chart labels, tooltip values); `ax_screenshot` or `ax_appshot` captures the window, and `ax_ocr_diff` reports what text changed. Call `ax_window_raise` first if the window may be covered, since pointer events go to the topmost window.
+4. **Verify**: `ax_ocr` reads rendered text (chart labels, tooltip values); `ax_screenshot` or `ax_appshot` captures the window, and `ax_ocr_diff` reports what text changed.
 5. **Iterate**: fix the source with `edit_and_render`; the window hot-reloads, keeping `@State` when it can, so repeat step 3 to confirm.
 
 Point coordinates for the `ax_window_*` tools are measured from the window's top-left corner, title bar included; `ax_ocr` reports text positions in the same space, so its results can be passed straight to `ax_window_click` or `ax_window_hover`.

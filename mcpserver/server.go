@@ -174,7 +174,7 @@ func NewServer(opts Options) *mcp.Server {
 		if err := registerAXTools(s); err != nil {
 			log.Printf("mcpserver: %v", err)
 		}
-		s.AddReceivingMiddleware(st.axMainThread)
+		s.AddReceivingMiddleware(st.axScope, st.axMainThread)
 	}
 	return s
 }
