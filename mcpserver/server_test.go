@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"os/exec"
@@ -561,6 +563,326 @@ import Charts
 		t.Fatalf("render_preview(Healthy Chart) returned error: %s", extractText(okRes))
 	}
 	_ = extractImagePNG(t, okRes)
+}
+
+func TestHostingRendererFitColorSpaceAndDepFiles(t *testing.T) {
+	ctx := context.Background()
+	session, cleanup := startTestSession(t)
+	defer cleanup()
+
+	workDir := t.TempDir()
+	depPath := filepath.Join(workDir, "Tokens.swift")
+	const depSwift = `import SwiftUI
+
+enum DesignTokens {
+    static let accent = Color(red: 0.15, green: 0.45, blue: 0.90)
+    static let cardWidth: CGFloat = 320
+    static let cardHeight: CGFloat = 180
+}
+`
+	if err := os.WriteFile(depPath, []byte(depSwift), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	viewPath := filepath.Join(workDir, "ToggleCard.swift")
+	const viewSwift = `import SwiftUI
+
+struct ToggleCard: View {
+    @State private var enabled = true
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("Hosting Renderer")
+                .font(.headline)
+                .foregroundStyle(.white)
+            Toggle("Active", isOn: $enabled)
+                .toggleStyle(.switch)
+        }
+        .padding(16)
+        .frame(width: DesignTokens.cardWidth, height: DesignTokens.cardHeight)
+        .background(DesignTokens.accent)
+    }
+}
+
+#Preview("Toggle Card") {
+    ToggleCard()
+}
+`
+	if err := os.WriteFile(viewPath, []byte(viewSwift), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. list_previews with dep_files and jobs
+	listRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "list_previews",
+		Arguments: map[string]any{
+			"files":     []string{viewPath},
+			"dep_files": []string{depPath},
+			"jobs":      2,
+		},
+	})
+	if err != nil {
+		t.Fatalf("list_previews: %v", err)
+	}
+	if listRes.IsError {
+		t.Fatalf("list_previews error: %s", extractText(listRes))
+	}
+	var listOut ListPreviewsOutput
+	unmarshalTextContent(t, listRes, &listOut)
+	if len(listOut.Previews) != 1 || listOut.Previews[0].Name != "Toggle Card" {
+		t.Fatalf("unexpected previews: %+v", listOut.Previews)
+	}
+
+	// 2. render_preview with default hosting renderer, fit=true, p3 color space, at=20ms
+	outPNG := filepath.Join(workDir, "fit-hosting.png")
+	renderRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files":       []string{viewPath},
+			"dep_files":   []string{depPath},
+			"jobs":        2,
+			"name":        "Toggle Card",
+			"fit":         true,
+			"scale":       1,
+			"color_space": "p3",
+			"at":          "20ms",
+			"out_path":    outPNG,
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(hosting+fit): %v", err)
+	}
+	if renderRes.IsError {
+		t.Fatalf("render_preview(hosting+fit) error: %s", extractText(renderRes))
+	}
+	var renderOut RenderPreviewOutput
+	unmarshalTextContent(t, renderRes, &renderOut)
+	if renderOut.Width != 320 || renderOut.Height != 180 {
+		t.Errorf("fit dimensions = %.0fx%.0f, want 320x180", renderOut.Width, renderOut.Height)
+	}
+	if renderOut.ColorSpace == "" {
+		t.Errorf("expected non-empty color_space")
+	}
+	if renderOut.VisualLint == nil {
+		t.Fatalf("expected visual_lint report")
+	}
+	if renderOut.VisualLint.BlankFrame {
+		t.Errorf("expected non-blank frame, got %+v", renderOut.VisualLint)
+	}
+	if renderOut.VisualLint.PlaceholderPixels != 0 {
+		t.Errorf("hosting renderer should not emit placeholder pixels, got %+v", renderOut.VisualLint)
+	}
+	_ = extractImagePNG(t, renderRes)
+
+	// 3. render_preview with srgb color space and imagerenderer fallback
+	srgbRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files":       []string{viewPath},
+			"dep_files":   []string{depPath},
+			"name":        "Toggle Card",
+			"width":       320,
+			"height":      180,
+			"scale":       1,
+			"renderer":    "imagerenderer",
+			"color_space": "srgb",
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(imagerenderer): %v", err)
+	}
+	if srgbRes.IsError {
+		t.Fatalf("render_preview(imagerenderer) error: %s", extractText(srgbRes))
+	}
+	var srgbOut RenderPreviewOutput
+	unmarshalTextContent(t, srgbRes, &srgbOut)
+	if srgbOut.ColorSpace != "srgb" {
+		t.Errorf("imagerenderer color_space = %q, want srgb", srgbOut.ColorSpace)
+	}
+}
+
+func TestVisualLint(t *testing.T) {
+	dir := t.TempDir()
+
+	writePNG := func(name string, img image.Image) string {
+		p := filepath.Join(dir, name)
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := png.Encode(f, img); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// 1. Blank frame
+	blank := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			blank.SetRGBA(x, y, color.RGBA{R: 20, G: 20, B: 20, A: 255})
+		}
+	}
+	rep := lintPNG(writePNG("blank.png", blank))
+	if rep == nil || !rep.BlankFrame || len(rep.Warnings) == 0 {
+		t.Errorf("blank frame lint = %+v, want BlankFrame=true with warning", rep)
+	}
+
+	// 2. Placeholder-yellow pixels
+	ph := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			if x < 8 && y < 8 {
+				ph.SetRGBA(x, y, color.RGBA{R: 255, G: 204, B: 0, A: 255})
+			} else {
+				ph.SetRGBA(x, y, color.RGBA{R: 10, G: 10, B: 10, A: 255})
+			}
+		}
+	}
+	rep = lintPNG(writePNG("placeholder.png", ph))
+	if rep == nil || rep.BlankFrame || rep.PlaceholderPixels != 64 || len(rep.Warnings) == 0 {
+		t.Errorf("placeholder lint = %+v, want PlaceholderPixels=64 with warning", rep)
+	}
+
+	// 3. Healthy frame
+	okImg := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			okImg.SetRGBA(x, y, color.RGBA{R: uint8(x * 16), G: uint8(y * 16), B: 120, A: 255})
+		}
+	}
+	rep = lintPNG(writePNG("healthy.png", okImg))
+	if rep == nil || rep.BlankFrame || rep.PlaceholderPixels != 0 || len(rep.Warnings) != 0 {
+		t.Errorf("healthy lint = %+v, want clean report", rep)
+	}
+}
+
+func TestCompileListWorkerIsolation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Write a tiny valid PNG fixture that the mock worker copies into -out.
+	fixturePNG := filepath.Join(dir, "fixture.png")
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := 0; y < 16; y++ {
+		for x := 0; x < 16; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(x * 10), G: 80, B: 200, A: 255})
+		}
+	}
+	f, err := os.Create(fixturePNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// Mock worker implementing _compile-list and _render-dylib JSON contracts.
+	workerPath := filepath.Join(dir, "mock-worker.sh")
+	script := `#!/bin/sh
+cmd="$1"
+shift
+case "$cmd" in
+  _compile-list)
+    for arg in "$@"; do
+      case "$arg" in
+        *Crash.swift)
+          exit 133
+          ;;
+      esac
+    done
+    printf '{"compile_ms":12,"dylib_path":"/tmp/mock.dylib","module_name":"MockMod","previews":[{"index":0,"name":"Mock View","location":"Mock.swift:1","file_id":"Mock.swift","line":1}]}\n'
+    ;;
+  _render-dylib)
+    out=""
+    while [ $# -gt 0 ]; do
+      if [ "$1" = "-out" ]; then
+        out="$2"
+        shift 2
+      else
+        shift
+      fi
+    done
+    cp "` + fixturePNG + `" "$out"
+    printf '{"width":240,"height":120,"pixel_width":480,"pixel_height":240,"color_space":"p3"}\n'
+    ;;
+  *)
+    echo "unexpected command $cmd" >&2
+    exit 2
+    ;;
+esac
+`
+	if err := os.WriteFile(workerPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	okSwift := filepath.Join(dir, "Ok.swift")
+	crashSwift := filepath.Join(dir, "Crash.swift")
+	if err := os.WriteFile(okSwift, []byte("// ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(crashSwift, []byte("// crash\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{
+		CacheDir:        t.TempDir(),
+		RenderOnMain:    testDispatcher.Dispatch,
+		RenderWorkerExe: workerPath,
+	})
+	client := mcp.NewClient(&mcp.Implementation{Name: "worker-test", Version: "0.0.1"}, nil)
+	st, ct := mcp.NewInMemoryTransports()
+	srvSess, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// 1. Crashing _compile-list returns clean tool error and server stays alive.
+	crashRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "list_previews",
+		Arguments: map[string]any{"files": []string{crashSwift}},
+	})
+	if err != nil {
+		t.Fatalf("list_previews(crash) transport error: %v", err)
+	}
+	if !crashRes.IsError {
+		t.Fatal("expected IsError=true when _compile-list crashes")
+	}
+
+	// 2. Subsequent render_preview succeeds via _compile-list + _render-dylib JSON.
+	renderRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files": []string{okSwift},
+			"fit":   true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(ok): %v", err)
+	}
+	if renderRes.IsError {
+		t.Fatalf("render_preview(ok) error: %s", extractText(renderRes))
+	}
+	var out RenderPreviewOutput
+	unmarshalTextContent(t, renderRes, &out)
+	if out.Width != 240 || out.Height != 120 || out.ColorSpace != "p3" {
+		t.Errorf("unexpected worker render output: %+v", out)
+	}
+	if out.VisualLint == nil || out.VisualLint.BlankFrame {
+		t.Errorf("unexpected visual_lint: %+v", out.VisualLint)
+	}
 }
 
 func extractText(res *mcp.CallToolResult) string {

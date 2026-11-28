@@ -3,14 +3,18 @@
 package mcpserver
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -58,11 +62,11 @@ type Options struct {
 	// ax_window_raise, and others); without it those tools return errors.
 	MainThread func(fn func()) error
 	// RenderWorkerExe, when non-empty, is the path to the swiftpreview binary
-	// used to execute PNG renders in an isolated child process
-	// (`<exe> _render-dylib ...`). Isolating renders protects the MCP server
-	// from Swift runtime traps (such as SIGTRAP / fatalError inside
-	// ImageRenderer.cgImage) so crashes return tool errors instead of killing
-	// the server.
+	// used to execute compilation, dylib discovery, and PNG renders in isolated
+	// child processes (`<exe> _compile-list ...` and `<exe> _render-dylib ...`).
+	// Isolating worker calls protects the MCP server from Swift runtime traps
+	// during dlopen, static initialization, or rendering so crashes return tool
+	// errors instead of killing the server.
 	RenderWorkerExe string
 }
 
@@ -120,8 +124,24 @@ func (d *MainDispatcher) Stop() {
 
 type cachedBundle struct {
 	contentHash string
+	dylibPath   string
+	moduleName  string
+	previews    []PreviewInfo
 	bundle      *preview.Bundle
 	reloadSeq   int64
+}
+
+type compiledBundle struct {
+	dylibPath string
+	previews  []PreviewInfo
+	bundle    *preview.Bundle
+}
+
+type compileListWorkerResult struct {
+	CompileMS  int64         `json:"compile_ms"`
+	DylibPath  string        `json:"dylib_path"`
+	ModuleName string        `json:"module_name"`
+	Previews   []PreviewInfo `json:"previews"`
 }
 
 type state struct {
@@ -187,35 +207,36 @@ func (st *state) runOnMain(fn func()) {
 	fn()
 }
 
-func (st *state) loadBundle(files []string) (bundle *preview.Bundle, compileMS int64, cached bool, err error) {
+func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProcess bool) (res *compiledBundle, compileMS int64, cached bool, err error) {
 	if len(files) == 0 {
 		return nil, 0, false, fmt.Errorf("at least one .swift file is required")
 	}
 
-	absPaths := make([]string, len(files))
-	for i, f := range files {
-		abs, err := filepath.Abs(f)
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("resolve %q: %w", f, err)
-		}
-		absPaths[i] = abs
+	absPaths, err := absAll(files)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	absDepPaths, err := absAll(depFiles)
+	if err != nil {
+		return nil, 0, false, err
 	}
 
-	sortedKeyPaths := make([]string, len(absPaths))
-	copy(sortedKeyPaths, absPaths)
-	sort.Strings(sortedKeyPaths)
-	key := strings.Join(sortedKeyPaths, "\x00")
+	sortedFiles := append([]string(nil), absPaths...)
+	sort.Strings(sortedFiles)
+	sortedDeps := append([]string(nil), absDepPaths...)
+	sort.Strings(sortedDeps)
+	key := strings.Join(sortedFiles, "\x00") + "\x01" + strings.Join(sortedDeps, "\x00")
 
 	h := sha256.New()
-	for _, p := range sortedKeyPaths {
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("read %q: %w", p, err)
+	for _, p := range sortedFiles {
+		if err := hashFile(h, "f", p); err != nil {
+			return nil, 0, false, err
 		}
-		_, _ = h.Write([]byte(p))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(data)
-		_, _ = h.Write([]byte{0})
+	}
+	for _, p := range sortedDeps {
+		if err := hashFile(h, "d", p); err != nil {
+			return nil, 0, false, err
+		}
 	}
 	contentHash := hex.EncodeToString(h.Sum(nil))
 
@@ -223,34 +244,164 @@ func (st *state) loadBundle(files []string) (bundle *preview.Bundle, compileMS i
 	defer st.mu.Unlock()
 
 	entry := st.bundles[key]
-	if entry != nil && entry.contentHash == contentHash && entry.bundle != nil {
-		return entry.bundle, 0, true, nil
+	if entry != nil && entry.contentHash == contentHash && entry.dylibPath != "" {
+		if !needsInProcess || entry.bundle != nil {
+			return &compiledBundle{
+				dylibPath: entry.dylibPath,
+				previews:  entry.previews,
+				bundle:    entry.bundle,
+			}, 0, true, nil
+		}
 	}
 
 	var seq int64 = 1
 	var modName string
 	if entry != nil {
 		seq = entry.reloadSeq + 1
-		if entry.bundle != nil {
+		modName = entry.moduleName
+		if modName == "" && entry.bundle != nil {
 			modName = entry.bundle.ModuleName
 		}
+	}
+	salt := fmt.Sprintf("mcp%d", seq)
+
+	if st.opts.RenderWorkerExe != "" && !needsInProcess {
+		wRes, wMS, unsupported, wErr := st.compileListInWorker(absPaths, absDepPaths, jobs, modName, salt)
+		if wErr == nil {
+			st.bundles[key] = &cachedBundle{
+				contentHash: contentHash,
+				dylibPath:   wRes.DylibPath,
+				moduleName:  wRes.ModuleName,
+				previews:    wRes.Previews,
+				reloadSeq:   seq,
+			}
+			return &compiledBundle{
+				dylibPath: wRes.DylibPath,
+				previews:  wRes.Previews,
+			}, wMS, false, nil
+		}
+		if !unsupported {
+			return nil, wMS, false, wErr
+		}
+		// Fall through to in-process compilation when the worker binary predates _compile-list.
 	}
 
 	start := time.Now()
 	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
 		CacheDir:   st.opts.CacheDir,
 		ModuleName: modName,
-		Salt:       fmt.Sprintf("mcp%d", seq),
+		Salt:       salt,
+		DepFiles:   absDepPaths,
+		Jobs:       jobs,
 	}, absPaths...)
 	elapsedMS := time.Since(start).Milliseconds()
 	if err != nil {
 		return nil, elapsedMS, false, err
 	}
 
+	entries := b.Entries()
+	previews := make([]PreviewInfo, 0, len(entries))
+	for i, e := range entries {
+		previews = append(previews, PreviewInfo{
+			Index:    i,
+			Name:     e.Name,
+			Location: e.Location(),
+			FileID:   e.FileID,
+			Line:     e.Line,
+		})
+	}
+
 	st.bundles[key] = &cachedBundle{
 		contentHash: contentHash,
+		dylibPath:   b.DylibPath,
+		moduleName:  b.ModuleName,
+		previews:    previews,
 		bundle:      b,
 		reloadSeq:   seq,
 	}
-	return b, elapsedMS, false, nil
+	return &compiledBundle{
+		dylibPath: b.DylibPath,
+		previews:  previews,
+		bundle:    b,
+	}, elapsedMS, false, nil
+}
+
+func (st *state) compileListInWorker(files, depFiles []string, jobs int, modName, salt string) (*compileListWorkerResult, int64, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+
+	args := []string{"_compile-list"}
+	if st.opts.CacheDir != "" {
+		args = append(args, "-cache-dir", st.opts.CacheDir)
+	}
+	if modName != "" {
+		args = append(args, "-module-name", modName)
+	}
+	if salt != "" {
+		args = append(args, "-salt", salt)
+	}
+	if jobs > 0 {
+		args = append(args, "-jobs", strconv.Itoa(jobs))
+	}
+	for _, dep := range depFiles {
+		args = append(args, "-dep", dep)
+	}
+	args = append(args, files...)
+
+	start := time.Now()
+	cmd := exec.CommandContext(ctx, st.opts.RenderWorkerExe, args...)
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+	err := cmd.Run()
+	elapsedMS := time.Since(start).Milliseconds()
+	if err != nil {
+		stderrStr := strings.TrimSpace(stderrBuf.String())
+		if strings.Contains(stderrStr, `unknown command "_compile-list"`) {
+			return nil, elapsedMS, true, err
+		}
+		detail := stderrStr
+		if detail == "" {
+			detail = strings.TrimSpace(stdoutBuf.String())
+		}
+		if detail != "" {
+			return nil, elapsedMS, false, fmt.Errorf("compile/list failed in worker (%v): %s", err, detail)
+		}
+		return nil, elapsedMS, false, fmt.Errorf("compile/list crashed in worker (%v)", err)
+	}
+
+	var out compileListWorkerResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdoutBuf.Bytes()), &out); err != nil {
+		return nil, elapsedMS, false, fmt.Errorf("parse _compile-list output: %w", err)
+	}
+	if out.CompileMS > 0 {
+		elapsedMS = out.CompileMS
+	}
+	return &out, elapsedMS, false, nil
+}
+
+func absAll(paths []string) ([]string, error) {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return nil, fmt.Errorf("resolve %q: %w", p, err)
+		}
+		out[i] = abs
+	}
+	return out, nil
+}
+
+func hashFile(h interface{ Write([]byte) (int, error) }, tag, path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read %q: %w", path, err)
+	}
+	_, _ = h.Write([]byte(tag))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(path))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write(data)
+	_, _ = h.Write([]byte{0})
+	return nil
 }
