@@ -401,17 +401,20 @@ func (w *liveWindow) view() ui.View {
 				Padding(16),
 		).FillSize()
 	case sel >= 0 && sel < len(entries):
-		stage = ui.ScrollView(
-			ui.VStack(
-				ui.Spacer(),
-				ui.HStack(
-					ui.Spacer(),
-					entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel)),
-					ui.Spacer(),
-				),
-				ui.Spacer(),
-			).Padding(16),
-		).Axes(ui.AxisHorizontal | ui.AxisVertical).FillSize()
+		preview := entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel))
+		// A scroll view proposes no size along its axes, which would shrink
+		// flexible previews (maxWidth/maxHeight .infinity) to their ideal
+		// size. Give the content at least the visible stage size so they
+		// fill it, while larger fixed-size previews still scroll.
+		stage = ui.GeometryReader(func(geo ui.GeometryProxy) ui.Viewable {
+			size := geo.Size()
+			return ui.ScrollView(
+				preview.Padding(16).Frame(ui.FrameOptions{
+					MinWidth:  size.Width,
+					MinHeight: size.Height,
+				}),
+			).Axes(ui.AxisHorizontal | ui.AxisVertical)
+		}).FillSize()
 	default:
 		stage = ui.VStack(
 			ui.Spacer(),
