@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -42,7 +44,9 @@ func applyAppAppearance(dark bool) {
 
 type liveWindow struct {
 	files         []string
+	depFiles      []string
 	cacheDir      string
+	jobs          int
 	mu            sync.Mutex
 	baseBundle    *preview.Bundle
 	reloadSeq     atomic.Int64
@@ -178,6 +182,8 @@ func (w *liveWindow) reload() error {
 		CacheDir:   w.cacheDir,
 		ModuleName: modName,
 		Salt:       fmt.Sprintf("w%d", seq),
+		DepFiles:   w.depFiles,
+		Jobs:       w.jobs,
 	}, w.files...)
 	if err != nil {
 		animateWindowState(ui.EaseInOutAnimation(0.18), func() {
@@ -238,15 +244,165 @@ func (w *liveWindow) exportPNG() {
 		return
 	}
 	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-%d.png", time.Now().Unix()))
+	dark := w.darkMode.Peek()
 	scheme := ui.ColorSchemeLight
-	if w.darkMode.Peek() {
+	if dark {
 		scheme = ui.ColorSchemeDark
 	}
-	if err := ui.RenderPNG(outPath, entries[sel].View().ColorScheme(scheme), 640, 480, 2); err != nil {
+	if _, err := ui.RenderHostingPNG(outPath, entries[sel].View().ColorScheme(scheme), ui.RenderOptions{
+		Fit:  true,
+		Dark: dark,
+	}); err != nil {
 		w.status.Set(fmt.Sprintf("Export failed: %v", err))
 		return
 	}
 	w.status.Set("Saved " + filepath.Base(outPath))
+}
+
+func (w *liveWindow) ctlStatus() ctlResponse {
+	b := w.bundle.Peek()
+	sel := w.selected.Peek()
+	dark := w.darkMode.Peek()
+
+	resp := ctlResponse{
+		PID:           os.Getpid(),
+		SelectedIndex: sel,
+		DarkMode:      dark,
+	}
+	if b != nil {
+		entries := b.Entries()
+		resp.Previews = make([]ctlPreviewInfo, 0, len(entries))
+		for i, e := range entries {
+			resp.Previews = append(resp.Previews, ctlPreviewInfo{
+				Index:    i,
+				Name:     e.Name,
+				Location: e.Location(),
+			})
+		}
+		if sel >= 0 && sel < len(entries) {
+			resp.SelectedName = entries[sel].Name
+		}
+	}
+	return resp
+}
+
+func (w *liveWindow) ctlSelect(arg string) (ctlResponse, error) {
+	b := w.bundle.Peek()
+	if b == nil || len(b.Entries()) == 0 {
+		return ctlResponse{}, fmt.Errorf("no previews loaded")
+	}
+	entries := b.Entries()
+	arg = strings.TrimSpace(arg)
+	if arg == "" {
+		return ctlResponse{}, fmt.Errorf("select requires an index or preview name")
+	}
+
+	idx := -1
+	if parsed, err := strconv.Atoi(arg); err == nil {
+		if parsed < 0 || parsed >= len(entries) {
+			return ctlResponse{}, fmt.Errorf("index %d out of range (0..%d)", parsed, len(entries)-1)
+		}
+		idx = parsed
+	} else {
+		idx = findPreviewByName(entries, arg)
+		if idx < 0 {
+			return ctlResponse{}, fmt.Errorf("preview %q not found", arg)
+		}
+	}
+
+	animateWindowState(ui.EaseInOutAnimation(0.15), func() {
+		w.selected.Set(idx)
+	})
+	resp := w.ctlStatus()
+	resp.SelectedIndex = idx
+	resp.SelectedName = entries[idx].Name
+	return resp, nil
+}
+
+func (w *liveWindow) ctlScheme(arg string) (ctlResponse, error) {
+	var dark bool
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "dark":
+		dark = true
+	case "light":
+		dark = false
+	default:
+		return ctlResponse{}, fmt.Errorf("invalid scheme %q (must be dark or light)", arg)
+	}
+	animateWindowState(ui.EaseInOutAnimation(0.15), func() {
+		w.darkMode.Set(dark)
+	})
+	applyAppAppearance(dark)
+	resp := w.ctlStatus()
+	resp.DarkMode = dark
+	return resp, nil
+}
+
+func (w *liveWindow) ctlReload() (ctlResponse, error) {
+	if len(w.files) == 0 {
+		return ctlResponse{}, fmt.Errorf("no files configured for reload")
+	}
+	w.reloadAsync()
+	return w.ctlStatus(), nil
+}
+
+func (w *liveWindow) ctlScreenshot(outPath string) (ctlResponse, error) {
+	outPath = strings.TrimSpace(outPath)
+	if outPath == "" {
+		return ctlResponse{}, fmt.Errorf("screenshot requires an output PNG path")
+	}
+	b := w.bundle.Peek()
+	if b == nil || len(b.Entries()) == 0 {
+		return ctlResponse{}, fmt.Errorf("no previews loaded")
+	}
+	entries := b.Entries()
+	sel := w.selected.Peek()
+	if sel < 0 || sel >= len(entries) {
+		sel = 0
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return ctlResponse{}, fmt.Errorf("create output dir: %w", err)
+	}
+	dark := w.darkMode.Peek()
+	scheme := ui.ColorSchemeLight
+	if dark {
+		scheme = ui.ColorSchemeDark
+	}
+	var renderErr error
+	if err := ui.RunOnMain(func() {
+		_, renderErr = ui.RenderHostingPNG(outPath, entries[sel].View().ColorScheme(scheme), ui.RenderOptions{
+			Fit:  true,
+			Dark: dark,
+		})
+	}); err != nil {
+		return ctlResponse{}, fmt.Errorf("dispatch screenshot: %w", err)
+	}
+	if renderErr != nil {
+		return ctlResponse{}, renderErr
+	}
+	resp := w.ctlStatus()
+	resp.PNGPath = outPath
+	return resp, nil
+}
+
+func findPreviewByName(entries []*preview.Entry, query string) int {
+	for i, e := range entries {
+		if e.Name == query {
+			return i
+		}
+	}
+	for i, e := range entries {
+		if strings.EqualFold(e.Name, query) {
+			return i
+		}
+	}
+	q := strings.ToLower(query)
+	for i, e := range entries {
+		if strings.Contains(strings.ToLower(e.Name), q) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (w *liveWindow) view() ui.View {

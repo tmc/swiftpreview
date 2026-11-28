@@ -6,9 +6,10 @@
 // Usage:
 //
 //	swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [file.swift ...]
-//	swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
-//	swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
-//	swiftpreview list [-json] <file.swift ...>
+//	swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] <file.swift ...>
+//	swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at 0.94s] [-frames 0.08,0.51] [-lint] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+//	swiftpreview list [-json] [-dep file.swift] [-jobs N] <file.swift ...>
+//	swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status> [arg]
 //	swiftpreview skills [name]
 package main
 
@@ -22,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -33,6 +35,70 @@ import (
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+
+func (s *stringSliceFlag) Set(v string) error {
+	if v == "" {
+		return nil
+	}
+	*s = append(*s, v)
+	return nil
+}
+
+type cliRenderedFrame struct {
+	OffsetMS    int64             `json:"offset_ms"`
+	PNGPath     string            `json:"png_path"`
+	Width       float64           `json:"width"`
+	Height      float64           `json:"height"`
+	PixelWidth  int               `json:"pixel_width,omitempty"`
+	PixelHeight int               `json:"pixel_height,omitempty"`
+	ColorSpace  string            `json:"color_space,omitempty"`
+	VisualLint  *VisualLintReport `json:"visual_lint,omitempty"`
+}
+
+type cliRenderedPreview struct {
+	Index       int                `json:"index"`
+	Name        string             `json:"name"`
+	Location    string             `json:"location"`
+	PNGPath     string             `json:"png_path"`
+	Width       float64            `json:"width"`
+	Height      float64            `json:"height"`
+	PixelWidth  int                `json:"pixel_width,omitempty"`
+	PixelHeight int                `json:"pixel_height,omitempty"`
+	ColorSpace  string             `json:"color_space,omitempty"`
+	Renderer    string             `json:"renderer,omitempty"`
+	RenderMS    int64              `json:"render_ms"`
+	Frames      []cliRenderedFrame `json:"frames,omitempty"`
+	VisualLint  *VisualLintReport  `json:"visual_lint,omitempty"`
+	Error       string             `json:"error,omitempty"`
+}
+
+type cliRenderOutput struct {
+	CompileMS  int64                `json:"compile_ms"`
+	OutDir     string               `json:"out_dir,omitempty"`
+	DylibPath  string               `json:"dylib_path"`
+	Renderer   string               `json:"renderer,omitempty"`
+	ColorSpace string               `json:"color_space,omitempty"`
+	Previews   []cliRenderedPreview `json:"previews"`
+}
+
+type renderDylibOutput struct {
+	Width       float64 `json:"width"`
+	Height      float64 `json:"height"`
+	PixelWidth  int     `json:"pixel_width"`
+	PixelHeight int     `json:"pixel_height"`
+	ColorSpace  string  `json:"color_space"`
+}
+
+type compileListOutput struct {
+	CompileMS  int64                   `json:"compile_ms"`
+	DylibPath  string                  `json:"dylib_path"`
+	ModuleName string                  `json:"module_name"`
+	Previews   []mcpserver.PreviewInfo `json:"previews"`
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -63,8 +129,17 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "_compile-list":
+		if err := runCompileList(args); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "list":
 		if err := runList(args); err != nil {
+			log.Fatal(err)
+		}
+	case "ctl":
+		if err := runCtl(args); err != nil {
 			log.Fatal(err)
 		}
 	case "skills":
@@ -82,10 +157,11 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [file.swift ...]
-  swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
-  swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
-  swiftpreview list [-json] <file.swift ...>
+  swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [-ctl-socket path] [file.swift ...]
+  swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] [-ctl-socket path] <file.swift ...>
+  swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at dur] [-frames csv] [-lint] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+  swiftpreview list [-json] [-dep file.swift] [-jobs N] <file.swift ...>
+  swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status> [arg]
   swiftpreview skills [name]
 `)
 }
@@ -96,10 +172,11 @@ func runMCP(args []string) {
 	showWindow := fs.Bool("window", false, "open a live interactive macOS preview window synced with MCP calls")
 	schemeName := fs.String("scheme", "dark", "initial window color scheme: dark or light")
 	axTools := fs.Bool("ax", true, "with -window, register ax_* accessibility tools (click, hover, drag, tree, OCR, screenshot) for the live window")
+	ctlSocket := fs.String("ctl-socket", "", "with -window, Unix socket path for swiftpreview ctl IPC")
 	_ = fs.Parse(args)
 
 	if *showWindow {
-		runMCPWithWindow(*cacheDir, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", *axTools, fs.Args())
+		runMCPWithWindow(*cacheDir, *ctlSocket, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", *axTools, fs.Args())
 		return
 	}
 
@@ -132,11 +209,16 @@ func runMCP(args []string) {
 	})
 }
 
-func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string) {
+func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools bool, initialFiles []string) {
 	exe, _ := os.Executable()
 	ui.Main(func() {
 		applyAppAppearance(dark)
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
+		if ctlSrv, err := startCtlServer(ctlSocket, ctlSocket == "", win); err != nil {
+			log.Printf("swiftpreview ctl server: %v", err)
+		} else {
+			defer ctlSrv.Close()
+		}
 		if len(initialFiles) > 0 {
 			_ = win.reload()
 			go watchPreviewFiles(initialFiles, win.watching.Peek, win.reloadAsync)
@@ -187,6 +269,10 @@ func runShow(args []string) error {
 	schemeName := fs.String("scheme", "dark", "initial color scheme: dark or light")
 	index := fs.Int("index", 0, "0-based index of #Preview to select")
 	watch := fs.Bool("watch", true, "watch .swift files and auto-reload on save")
+	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
+	ctlSocket := fs.String("ctl-socket", "", "Unix socket path for swiftpreview ctl IPC")
+	var depFiles stringSliceFlag
+	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -204,15 +290,24 @@ func runShow(args []string) error {
 		return fmt.Errorf("show: invalid -scheme %q (must be dark or light)", *schemeName)
 	}
 
+	watchPaths := append(append([]string(nil), files...), depFiles...)
+
 	var retErr error
 	ui.Main(func() {
 		applyAppAppearance(dark)
 		win := newLiveWindow(files, *cacheDir, dark, *watch)
+		win.depFiles = depFiles
+		win.jobs = *jobs
+		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
+			log.Printf("swiftpreview ctl server: %v", err)
+		} else {
+			defer ctlSrv.Close()
+		}
 		_ = win.reload()
 		if *index > 0 {
 			win.selected.Set(*index)
 		}
-		go watchPreviewFiles(files, win.watching.Peek, win.reloadAsync)
+		go watchPreviewFiles(watchPaths, win.watching.Peek, win.reloadAsync)
 
 		retErr = ui.Run(ui.App{
 			StandardMenus: true,
@@ -231,6 +326,10 @@ func runShow(args []string) error {
 func runList(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
+	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
+	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
+	var depFiles stringSliceFlag
+	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -240,7 +339,11 @@ func runList(args []string) error {
 	}
 
 	start := time.Now()
-	b, err := preview.CompileAndLoad(files...)
+	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
+		CacheDir: *cacheDir,
+		DepFiles: depFiles,
+		Jobs:     *jobs,
+	}, files...)
 	if err != nil {
 		return err
 	}
@@ -279,10 +382,23 @@ func runRender(args []string) error {
 	fs := flag.NewFlagSet("render", flag.ExitOnError)
 	showWindow := fs.Bool("window", false, "open an interactive live preview window instead of rendering PNGs")
 	outDir := fs.String("out", "", "output directory for rendered PNGs (defaults to a temporary directory)")
+	outFile := fs.String("out-file", "", "output PNG file path for single-preview rendering")
+	index := fs.Int("index", -1, "0-based index of #Preview to render (default -1 renders all)")
+	name := fs.String("name", "", "optional #Preview display name to render")
 	width := fs.Float64("width", 640, "render width in points")
 	height := fs.Float64("height", 480, "render height in points")
 	scale := fs.Float64("scale", 2, "display scale factor")
+	fit := fs.Bool("fit", false, "size each preview to its intrinsic fittingSize")
 	schemeName := fs.String("scheme", "dark", "color scheme: dark or light")
+	rendererName := fs.String("renderer", "hosting", "offscreen renderer: hosting or imagerenderer")
+	colorSpaceName := fs.String("color-space", "p3", "output PNG color space: p3 or srgb")
+	atStr := fs.String("at", "", "runloop pump duration before capture (e.g. 0.94s, 940ms, or 0.94)")
+	framesStr := fs.String("frames", "", "comma-separated animation timestamps to capture in one window (e.g. 0.08,0.51,0.94)")
+	lintFlag := fs.Bool("lint", false, "run visual-lint checks on rendered PNGs (default true in -json mode)")
+	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
+	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
+	var depFiles stringSliceFlag
+	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -291,51 +407,148 @@ func runRender(args []string) error {
 	if len(files) == 0 {
 		return fmt.Errorf("render: at least one .swift file is required")
 	}
+
+	var explicitWidth, explicitHeight, explicitLint bool
+	var pngFlags []string
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "width":
+			explicitWidth = true
+			pngFlags = append(pngFlags, "-width")
+		case "height":
+			explicitHeight = true
+			pngFlags = append(pngFlags, "-height")
+		case "lint":
+			explicitLint = true
+			pngFlags = append(pngFlags, "-lint")
+		case "out", "out-file", "json", "scale", "fit", "at", "frames", "color-space", "renderer":
+			pngFlags = append(pngFlags, "-"+f.Name)
+		}
+	})
+
 	if *showWindow {
 		// -window opens an interactive window and runs until it is
 		// closed; it writes no PNGs. Reject PNG flags rather than
 		// silently ignoring them, which looks like a hang.
-		var pngFlags []string
-		fs.Visit(func(f *flag.Flag) {
-			switch f.Name {
-			case "out", "json", "width", "height", "scale":
-				pngFlags = append(pngFlags, "-"+f.Name)
-			}
-		})
 		if len(pngFlags) > 0 {
 			return fmt.Errorf("render: -window opens an interactive window and writes no PNGs; drop %s or drop -window", strings.Join(pngFlags, ", "))
 		}
-		return runShow(append([]string{"-scheme", *schemeName}, files...))
+		showArgs := []string{"-scheme", *schemeName}
+		if *cacheDir != "" {
+			showArgs = append(showArgs, "-cache-dir", *cacheDir)
+		}
+		if *jobs > 0 {
+			showArgs = append(showArgs, "-jobs", strconv.Itoa(*jobs))
+		}
+		if *index >= 0 {
+			showArgs = append(showArgs, "-index", strconv.Itoa(*index))
+		}
+		for _, dep := range depFiles {
+			showArgs = append(showArgs, "-dep", dep)
+		}
+		return runShow(append(showArgs, files...))
 	}
-	if *width <= 0 || *height <= 0 || *scale <= 0 {
+
+	if *index >= 0 && *name != "" {
+		return fmt.Errorf("render: specify at most one of -index or -name")
+	}
+	if *scale <= 0 {
+		return fmt.Errorf("render: -scale must be positive")
+	}
+	if !*fit && (*width <= 0 || *height <= 0) {
 		return fmt.Errorf("render: -width, -height, and -scale must be positive")
+	}
+	if *fit && ((explicitWidth && *width <= 0) || (explicitHeight && *height <= 0)) {
+		return fmt.Errorf("render: explicit -width and -height must be positive")
+	}
+
+	renderer := strings.ToLower(strings.TrimSpace(*rendererName))
+	switch renderer {
+	case "hosting", "imagerenderer":
+	default:
+		return fmt.Errorf("render: invalid -renderer %q (must be hosting or imagerenderer)", *rendererName)
+	}
+
+	colorSpace, err := normalizeColorSpace(*colorSpaceName)
+	if err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+
+	var waitDur time.Duration
+	if strings.TrimSpace(*atStr) != "" {
+		d, err := parseDurationArg(*atStr)
+		if err != nil {
+			return fmt.Errorf("render: invalid -at %q: %w", *atStr, err)
+		}
+		waitDur = d
+	}
+
+	var frameOffsets []time.Duration
+	if strings.TrimSpace(*framesStr) != "" {
+		if renderer != "hosting" {
+			return fmt.Errorf("render: -frames requires -renderer hosting")
+		}
+		offsets, err := parseFrameOffsets(*framesStr)
+		if err != nil {
+			return fmt.Errorf("render: invalid -frames %q: %w", *framesStr, err)
+		}
+		frameOffsets = offsets
 	}
 
 	var scheme ui.ColorScheme
+	var dark bool
 	switch strings.ToLower(strings.TrimSpace(*schemeName)) {
 	case "dark":
 		scheme = ui.ColorSchemeDark
+		dark = true
 	case "light":
 		scheme = ui.ColorSchemeLight
+		dark = false
 	default:
 		return fmt.Errorf("render: invalid -scheme %q (must be dark or light)", *schemeName)
 	}
 
-	dir := *outDir
-	if dir == "" {
-		var err error
-		dir, err = os.MkdirTemp("", "swiftpreview-render-*")
-		if err != nil {
-			return fmt.Errorf("render: create temp dir: %w", err)
+	runLint := *lintFlag || (*asJSON && !explicitLint)
+
+	renderW := *width
+	renderH := *height
+	if *fit {
+		if !explicitWidth {
+			renderW = 0
 		}
-	} else if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("render: create output dir: %w", err)
+		if !explicitHeight {
+			renderH = 0
+		}
+	}
+
+	dir := *outDir
+	if *outFile == "" {
+		if dir == "" {
+			var err error
+			dir, err = os.MkdirTemp("", "swiftpreview-render-*")
+			if err != nil {
+				return fmt.Errorf("render: create temp dir: %w", err)
+			}
+		} else if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("render: create output dir: %w", err)
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(*outFile), 0o755); err != nil {
+			return fmt.Errorf("render: create output file dir: %w", err)
+		}
+		if dir == "" {
+			dir = filepath.Dir(*outFile)
+		}
 	}
 
 	var retErr error
 	ui.Main(func() {
 		start := time.Now()
-		b, err := preview.CompileAndLoad(files...)
+		b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
+			CacheDir: *cacheDir,
+			DepFiles: depFiles,
+			Jobs:     *jobs,
+		}, files...)
 		if err != nil {
 			retErr = err
 			return
@@ -343,24 +556,151 @@ func runRender(args []string) error {
 		compileMS := time.Since(start).Milliseconds()
 
 		entries := b.Entries()
-		results := make([]mcpserver.RenderedPreview, 0, len(entries))
-		for i, e := range entries {
-			pngPath := filepath.Join(dir, fmt.Sprintf("%02d-%s.png", i, sanitizeName(e.Name)))
+		if len(entries) == 0 {
+			retErr = fmt.Errorf("render: no #Preview blocks found")
+			return
+		}
+
+		type selectedEntry struct {
+			index int
+			entry *preview.Entry
+		}
+		var targets []selectedEntry
+		switch {
+		case *name != "":
+			idx := findPreviewByName(entries, *name)
+			if idx < 0 {
+				retErr = fmt.Errorf("render: preview %q not found", *name)
+				return
+			}
+			targets = append(targets, selectedEntry{index: idx, entry: entries[idx]})
+		case *index >= 0:
+			if *index >= len(entries) {
+				retErr = fmt.Errorf("render: -index %d out of range (0..%d)", *index, len(entries)-1)
+				return
+			}
+			targets = append(targets, selectedEntry{index: *index, entry: entries[*index]})
+		case *outFile != "":
+			targets = append(targets, selectedEntry{index: 0, entry: entries[0]})
+		default:
+			for i, e := range entries {
+				targets = append(targets, selectedEntry{index: i, entry: e})
+			}
+		}
+
+		results := make([]cliRenderedPreview, 0, len(targets))
+		for _, t := range targets {
+			e := t.entry
+			view := e.View().ColorScheme(scheme)
 			rStart := time.Now()
-			rErr := ui.RenderPNG(pngPath, e.View().ColorScheme(scheme), *width, *height, *scale)
+
+			if len(frameOffsets) > 0 {
+				framePaths := make([]string, len(frameOffsets))
+				for fi := range frameOffsets {
+					framePaths[fi] = frameOutputPath(*outFile, dir, t.index, e.Name, fi)
+				}
+				fRes, fErr := ui.RenderHostingFrames(view, ui.RenderOptions{
+					Width:      renderW,
+					Height:     renderH,
+					Scale:      *scale,
+					Fit:        *fit,
+					ColorSpace: colorSpace,
+					Wait:       waitDur,
+					Dark:       dark,
+				}, frameOffsets, framePaths)
+				rMS := time.Since(rStart).Milliseconds()
+				item := cliRenderedPreview{
+					Index:      t.index,
+					Name:       e.Name,
+					Location:   e.Location(),
+					Renderer:   renderer,
+					ColorSpace: colorSpace,
+					RenderMS:   rMS,
+				}
+				if fErr != nil {
+					item.Error = fErr.Error()
+				} else {
+					item.Frames = make([]cliRenderedFrame, 0, len(fRes))
+					for fi, fr := range fRes {
+						cf := cliRenderedFrame{
+							OffsetMS:    frameOffsets[fi].Milliseconds(),
+							PNGPath:     framePaths[fi],
+							Width:       fr.Width,
+							Height:      fr.Height,
+							PixelWidth:  fr.PixelWidth,
+							PixelHeight: fr.PixelHeight,
+							ColorSpace:  fr.ColorSpace,
+						}
+						if runLint {
+							if rep, lErr := LintPNG(framePaths[fi]); lErr == nil {
+								cf.VisualLint = &rep
+							}
+						}
+						item.Frames = append(item.Frames, cf)
+					}
+					if len(item.Frames) > 0 {
+						first := item.Frames[0]
+						item.PNGPath = first.PNGPath
+						item.Width = first.Width
+						item.Height = first.Height
+						item.PixelWidth = first.PixelWidth
+						item.PixelHeight = first.PixelHeight
+						item.ColorSpace = first.ColorSpace
+						item.VisualLint = first.VisualLint
+					}
+				}
+				results = append(results, item)
+				continue
+			}
+
+			pngPath := *outFile
+			if pngPath == "" {
+				pngPath = filepath.Join(dir, fmt.Sprintf("%02d-%s.png", t.index, sanitizeName(e.Name)))
+			}
+
+			var res ui.RenderResult
+			var rErr error
+			if renderer == "hosting" {
+				res, rErr = ui.RenderHostingPNG(pngPath, view, ui.RenderOptions{
+					Width:      renderW,
+					Height:     renderH,
+					Scale:      *scale,
+					Fit:        *fit,
+					ColorSpace: colorSpace,
+					Wait:       waitDur,
+					Dark:       dark,
+				})
+			} else {
+				rErr = ui.RenderPNG(pngPath, view, *width, *height, *scale)
+				res = ui.RenderResult{
+					Width:       *width,
+					Height:      *height,
+					PixelWidth:  int(*width * *scale),
+					PixelHeight: int(*height * *scale),
+					ColorSpace:  "srgb",
+				}
+			}
 			rMS := time.Since(rStart).Milliseconds()
-			item := mcpserver.RenderedPreview{
-				Index:    i,
-				Name:     e.Name,
-				Location: e.Location(),
-				PNGPath:  pngPath,
-				Width:    *width,
-				Height:   *height,
-				RenderMS: rMS,
+			item := cliRenderedPreview{
+				Index:       t.index,
+				Name:        e.Name,
+				Location:    e.Location(),
+				PNGPath:     pngPath,
+				Width:       res.Width,
+				Height:      res.Height,
+				PixelWidth:  res.PixelWidth,
+				PixelHeight: res.PixelHeight,
+				ColorSpace:  res.ColorSpace,
+				Renderer:    renderer,
+				RenderMS:    rMS,
 			}
 			if rErr != nil {
 				item.Error = rErr.Error()
 				item.PNGPath = ""
+			} else if runLint {
+				if rep, lErr := LintPNG(pngPath); lErr == nil {
+					item.VisualLint = &rep
+				}
 			}
 			results = append(results, item)
 		}
@@ -368,11 +708,13 @@ func runRender(args []string) error {
 		if *asJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
-			retErr = enc.Encode(mcpserver.RenderAllPreviewsOutput{
-				CompileMS: compileMS,
-				OutDir:    dir,
-				DylibPath: b.DylibPath,
-				Previews:  results,
+			retErr = enc.Encode(cliRenderOutput{
+				CompileMS:  compileMS,
+				OutDir:     dir,
+				DylibPath:  b.DylibPath,
+				Renderer:   renderer,
+				ColorSpace: colorSpace,
+				Previews:   results,
 			})
 			return
 		}
@@ -383,8 +725,15 @@ func runRender(args []string) error {
 			target := r.PNGPath
 			if r.Error != "" {
 				target = "ERROR: " + r.Error
+			} else if len(r.Frames) > 1 {
+				target = fmt.Sprintf("%s (+%d frames)", r.PNGPath, len(r.Frames)-1)
 			}
 			fmt.Fprintf(tw, "%d\t%s\t%dms\t%s\n", r.Index, r.Name, r.RenderMS, target)
+			if r.VisualLint != nil && len(r.VisualLint.Warnings) > 0 {
+				for _, w := range r.VisualLint.Warnings {
+					fmt.Fprintf(os.Stderr, "visual-lint [%d %s]: %s\n", r.Index, r.Name, w)
+				}
+			}
 		}
 		retErr = tw.Flush()
 	})
@@ -400,15 +749,56 @@ func runRenderDylib(args []string) error {
 	scale := fs.Float64("scale", 2, "display scale factor")
 	schemeName := fs.String("scheme", "dark", "color scheme: dark or light")
 	outPath := fs.String("out", "", "output PNG path")
+	rendererName := fs.String("renderer", "hosting", "offscreen renderer: hosting or imagerenderer")
+	fit := fs.Bool("fit", false, "size preview to its intrinsic fittingSize")
+	colorSpaceName := fs.String("color-space", "p3", "output PNG color space: p3 or srgb")
+	wait := fs.Duration("wait", 60*time.Millisecond, "runloop pump duration before capture")
+	asJSON := fs.Bool("json", false, "output render result metadata as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if *dylibPath == "" || *outPath == "" {
 		return fmt.Errorf("_render-dylib: -dylib and -out are required")
 	}
+
+	var explicitWidth, explicitHeight bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "width":
+			explicitWidth = true
+		case "height":
+			explicitHeight = true
+		}
+	})
+
+	renderer := strings.ToLower(strings.TrimSpace(*rendererName))
+	switch renderer {
+	case "hosting", "imagerenderer":
+	default:
+		return fmt.Errorf("_render-dylib: invalid -renderer %q (must be hosting or imagerenderer)", *rendererName)
+	}
+
+	colorSpace, err := normalizeColorSpace(*colorSpaceName)
+	if err != nil {
+		return fmt.Errorf("_render-dylib: %w", err)
+	}
+
 	scheme := ui.ColorSchemeDark
+	dark := true
 	if strings.EqualFold(strings.TrimSpace(*schemeName), "light") {
 		scheme = ui.ColorSchemeLight
+		dark = false
+	}
+
+	renderW := *width
+	renderH := *height
+	if *fit {
+		if !explicitWidth {
+			renderW = 0
+		}
+		if !explicitHeight {
+			renderH = 0
+		}
 	}
 
 	var retErr error
@@ -423,9 +813,132 @@ func runRenderDylib(args []string) error {
 			retErr = fmt.Errorf("_render-dylib: index %d out of range (0..%d)", *index, len(entries)-1)
 			return
 		}
-		retErr = ui.RenderPNG(*outPath, entries[*index].View().ColorScheme(scheme), *width, *height, *scale)
+
+		view := entries[*index].View().ColorScheme(scheme)
+		var res ui.RenderResult
+		if renderer == "hosting" {
+			res, retErr = ui.RenderHostingPNG(*outPath, view, ui.RenderOptions{
+				Width:      renderW,
+				Height:     renderH,
+				Scale:      *scale,
+				Fit:        *fit,
+				ColorSpace: colorSpace,
+				Wait:       *wait,
+				Dark:       dark,
+			})
+		} else {
+			retErr = ui.RenderPNG(*outPath, view, *width, *height, *scale)
+			res = ui.RenderResult{
+				Width:       *width,
+				Height:      *height,
+				PixelWidth:  int(*width * *scale),
+				PixelHeight: int(*height * *scale),
+				ColorSpace:  "srgb",
+			}
+		}
+		if retErr != nil {
+			return
+		}
+		if *asJSON {
+			retErr = json.NewEncoder(stdout).Encode(renderDylibOutput{
+				Width:       res.Width,
+				Height:      res.Height,
+				PixelWidth:  res.PixelWidth,
+				PixelHeight: res.PixelHeight,
+				ColorSpace:  res.ColorSpace,
+			})
+		}
 	})
 	return retErr
+}
+
+func runCompileList(args []string) error {
+	fs := flag.NewFlagSet("_compile-list", flag.ContinueOnError)
+	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
+	moduleName := fs.String("module-name", "", "Swift module name override")
+	salt := fs.String("salt", "", "cache salt for distinct dylib path")
+	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs")
+	var depFiles stringSliceFlag
+	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	files := fs.Args()
+	if len(files) == 0 {
+		return fmt.Errorf("_compile-list: at least one .swift file is required")
+	}
+
+	start := time.Now()
+	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
+		CacheDir:   *cacheDir,
+		ModuleName: *moduleName,
+		Salt:       *salt,
+		Jobs:       *jobs,
+		DepFiles:   depFiles,
+	}, files...)
+	if err != nil {
+		return err
+	}
+	compileMS := time.Since(start).Milliseconds()
+
+	entries := b.Entries()
+	out := compileListOutput{
+		CompileMS:  compileMS,
+		DylibPath:  b.DylibPath,
+		ModuleName: b.ModuleName,
+		Previews:   make([]mcpserver.PreviewInfo, 0, len(entries)),
+	}
+	for i, e := range entries {
+		out.Previews = append(out.Previews, mcpserver.PreviewInfo{
+			Index:    i,
+			Name:     e.Name,
+			Location: e.Location(),
+			FileID:   e.FileID,
+			Line:     e.Line,
+		})
+	}
+	return json.NewEncoder(stdout).Encode(out)
+}
+
+func runCtl(args []string) error {
+	fs := flag.NewFlagSet("ctl", flag.ExitOnError)
+	socketPath := fs.String("socket", "", "Unix socket path of running swiftpreview window (defaults to latest)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		return fmt.Errorf("ctl: command required (select, scheme, reload, screenshot, status)")
+	}
+	cmd := strings.ToLower(strings.TrimSpace(rest[0]))
+	arg := strings.TrimSpace(strings.Join(rest[1:], " "))
+
+	switch cmd {
+	case "status", "reload":
+		if arg != "" {
+			return fmt.Errorf("ctl %s: unexpected argument %q", cmd, arg)
+		}
+	case "select", "scheme", "screenshot":
+		if arg == "" {
+			return fmt.Errorf("ctl %s: argument required", cmd)
+		}
+	default:
+		return fmt.Errorf("ctl: unknown command %q (valid: select, scheme, reload, screenshot, status)", rest[0])
+	}
+
+	resp, err := sendCtlRequest(*socketPath, ctlRequest{Command: cmd, Arg: arg})
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(resp); err != nil {
+		return err
+	}
+	if !resp.OK {
+		return fmt.Errorf("ctl %s: %s", cmd, resp.Error)
+	}
+	return nil
 }
 
 func runSkills(args []string) error {
@@ -447,6 +960,70 @@ func runSkills(args []string) error {
 	}
 	fmt.Fprintln(stdout, content)
 	return nil
+}
+
+func normalizeColorSpace(s string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "p3", "display-p3", "displayp3":
+		return "p3", nil
+	case "srgb":
+		return "srgb", nil
+	default:
+		return "", fmt.Errorf("invalid -color-space %q (must be p3 or srgb)", s)
+	}
+}
+
+func parseDurationArg(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return 0, fmt.Errorf("duration must be non-negative")
+		}
+		return d, nil
+	}
+	secs, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse duration %q: %w", s, err)
+	}
+	if secs < 0 {
+		return 0, fmt.Errorf("duration must be non-negative")
+	}
+	return time.Duration(secs * float64(time.Second)), nil
+}
+
+func parseFrameOffsets(csv string) ([]time.Duration, error) {
+	parts := strings.Split(csv, ",")
+	offsets := make([]time.Duration, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		d, err := parseDurationArg(p)
+		if err != nil {
+			return nil, err
+		}
+		offsets = append(offsets, d)
+	}
+	if len(offsets) == 0 {
+		return nil, fmt.Errorf("at least one frame offset is required")
+	}
+	return offsets, nil
+}
+
+func frameOutputPath(outFile, dir string, previewIndex int, previewName string, frameIndex int) string {
+	if outFile != "" {
+		ext := filepath.Ext(outFile)
+		if ext == "" {
+			ext = ".png"
+		}
+		base := strings.TrimSuffix(outFile, ext)
+		return fmt.Sprintf("%s-f%02d%s", base, frameIndex, ext)
+	}
+	return filepath.Join(dir, fmt.Sprintf("%02d-%s-f%02d.png", previewIndex, sanitizeName(previewName), frameIndex))
 }
 
 func sanitizeName(name string) string {
