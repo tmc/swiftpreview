@@ -57,6 +57,13 @@ type Options struct {
 	// AXTools needs it for the tools that act on the window (ax_click,
 	// ax_window_raise, and others); without it those tools return errors.
 	MainThread func(fn func()) error
+	// RenderWorkerExe, when non-empty, is the path to the swiftpreview binary
+	// used to execute PNG renders in an isolated child process
+	// (`<exe> _render-dylib ...`). Isolating renders protects the MCP server
+	// from Swift runtime traps (such as SIGTRAP / fatalError inside
+	// ImageRenderer.cgImage) so crashes return tool errors instead of killing
+	// the server.
+	RenderWorkerExe string
 }
 
 // MainDispatcher serializes callbacks onto a dedicated main-thread loop

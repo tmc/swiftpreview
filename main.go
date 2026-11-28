@@ -54,6 +54,11 @@ func main() {
 		if err := runRender(args); err != nil {
 			log.Fatal(err)
 		}
+	case "_render-dylib":
+		if err := runRenderDylib(args); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "list":
 		if err := runList(args); err != nil {
 			log.Fatal(err)
@@ -94,11 +99,13 @@ func runMCP(args []string) {
 		return
 	}
 
+	exe, _ := os.Executable()
 	ui.Main(func() {
 		disp := mcpserver.NewMainDispatcher()
 		srv := mcpserver.NewServer(mcpserver.Options{
-			CacheDir:     *cacheDir,
-			RenderOnMain: disp.Dispatch,
+			CacheDir:        *cacheDir,
+			RenderOnMain:    disp.Dispatch,
+			RenderWorkerExe: exe,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -122,6 +129,7 @@ func runMCP(args []string) {
 }
 
 func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string) {
+	exe, _ := os.Executable()
 	ui.Main(func() {
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
 		if len(initialFiles) > 0 {
@@ -136,10 +144,11 @@ func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string
 					fn()
 				}
 			},
-			OnShowPreview:  win.ShowBundle,
-			AutoShowWindow: true,
-			AXTools:        axTools,
-			MainThread:     ui.RunOnMain,
+			OnShowPreview:   win.ShowBundle,
+			AutoShowWindow:  true,
+			AXTools:         axTools,
+			MainThread:      ui.RunOnMain,
+			RenderWorkerExe: exe,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -359,6 +368,43 @@ func runRender(args []string) error {
 			fmt.Fprintf(tw, "%d\t%s\t%dms\t%s\n", r.Index, r.Name, r.RenderMS, target)
 		}
 		retErr = tw.Flush()
+	})
+	return retErr
+}
+
+func runRenderDylib(args []string) error {
+	fs := flag.NewFlagSet("_render-dylib", flag.ContinueOnError)
+	dylibPath := fs.String("dylib", "", "path to already-compiled preview dylib")
+	index := fs.Int("index", 0, "0-based preview index")
+	width := fs.Float64("width", 640, "render width in points")
+	height := fs.Float64("height", 480, "render height in points")
+	scale := fs.Float64("scale", 2, "display scale factor")
+	schemeName := fs.String("scheme", "dark", "color scheme: dark or light")
+	outPath := fs.String("out", "", "output PNG path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *dylibPath == "" || *outPath == "" {
+		return fmt.Errorf("_render-dylib: -dylib and -out are required")
+	}
+	scheme := ui.ColorSchemeDark
+	if strings.EqualFold(strings.TrimSpace(*schemeName), "light") {
+		scheme = ui.ColorSchemeLight
+	}
+
+	var retErr error
+	ui.Main(func() {
+		b, err := preview.LoadDylib(*dylibPath)
+		if err != nil {
+			retErr = err
+			return
+		}
+		entries := b.Entries()
+		if *index < 0 || *index >= len(entries) {
+			retErr = fmt.Errorf("_render-dylib: index %d out of range (0..%d)", *index, len(entries)-1)
+			return
+		}
+		retErr = ui.RenderPNG(*outPath, entries[*index].View().ColorScheme(scheme), *width, *height, *scale)
 	})
 	return retErr
 }

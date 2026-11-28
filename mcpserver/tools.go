@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -264,7 +266,7 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 		}
 	}
 
-	renderMS, err := st.renderEntryPNG(outPath, entry, width, height, scale, scheme)
+	renderMS, err := st.renderEntryPNG(b.DylibPath, outPath, idx, entry, width, height, scale, schemeName, scheme)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, err
 	}
@@ -316,7 +318,7 @@ func (st *state) handleRenderAllPreviews(args RenderAllPreviewsInput) (*mcp.Call
 	if err != nil {
 		return nil, RenderAllPreviewsOutput{}, err
 	}
-	width, height, scale, _, scheme, err := normalizeRenderParams(args.Width, args.Height, args.Scale, args.ColorScheme)
+	width, height, scale, schemeName, scheme, err := normalizeRenderParams(args.Width, args.Height, args.Scale, args.ColorScheme)
 	if err != nil {
 		return nil, RenderAllPreviewsOutput{}, err
 	}
@@ -337,7 +339,7 @@ func (st *state) handleRenderAllPreviews(args RenderAllPreviewsInput) (*mcp.Call
 	for i, e := range entries {
 		fileName := fmt.Sprintf("%02d-%s.png", i, sanitizeFilename(e.Name))
 		pngPath := filepath.Join(outDir, fileName)
-		renderMS, rErr := st.renderEntryPNG(pngPath, e, width, height, scale, scheme)
+		renderMS, rErr := st.renderEntryPNG(b.DylibPath, pngPath, i, e, width, height, scale, schemeName, scheme)
 		item := RenderedPreview{
 			Index:    i,
 			Name:     e.Name,
@@ -438,9 +440,34 @@ func (st *state) handleEditAndRender(args EditAndRenderInput) (*mcp.CallToolResu
 	})
 }
 
-func (st *state) renderEntryPNG(outPath string, entry *preview.Entry, width, height, scale float64, scheme ui.ColorScheme) (int64, error) {
-	var renderErr error
+func (st *state) renderEntryPNG(dylibPath, outPath string, index int, entry *preview.Entry, width, height, scale float64, schemeName string, scheme ui.ColorScheme) (int64, error) {
 	start := time.Now()
+	if st.opts.RenderWorkerExe != "" && dylibPath != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, st.opts.RenderWorkerExe,
+			"_render-dylib",
+			"-dylib", dylibPath,
+			"-index", strconv.Itoa(index),
+			"-width", strconv.FormatFloat(width, 'f', -1, 64),
+			"-height", strconv.FormatFloat(height, 'f', -1, 64),
+			"-scale", strconv.FormatFloat(scale, 'f', -1, 64),
+			"-scheme", schemeName,
+			"-out", outPath,
+		)
+		out, err := cmd.CombinedOutput()
+		elapsedMS := time.Since(start).Milliseconds()
+		if err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				return elapsedMS, fmt.Errorf("render %q failed in worker (%v): %s", entry.Name, err, detail)
+			}
+			return elapsedMS, fmt.Errorf("render %q crashed in worker (%v) — SwiftUI/Swift Charts may have hit a runtime trap (for example, a 0 or negative value on a .log chart scale)", entry.Name, err)
+		}
+		return elapsedMS, nil
+	}
+
+	var renderErr error
 	st.runOnMain(func() {
 		renderErr = ui.RenderPNG(outPath, entry.View().ColorScheme(scheme), width, height, scale)
 	})

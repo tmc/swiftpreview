@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -468,6 +469,98 @@ func TestShowPreviewTool(t *testing.T) {
 	if calls != 2 || gotIndex != 0 || !gotDark {
 		t.Errorf("OnShowPreview got calls=%d index=%d dark=%v, want 2, 0, true", calls, gotIndex, gotDark)
 	}
+}
+
+func TestCrashIsolatedRenderSubprocess(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	// Build the swiftpreview binary so RenderWorkerExe isolates ImageRenderer
+	// traps in a child process.
+	binPath := filepath.Join(dir, "swiftpreview")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "..")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build swiftpreview worker: %v\n%s", err, string(out))
+	}
+
+	// Repro: Swift Charts .chartYScale(type: .log) with a 0 value triggers a
+	// Swift runtime SIGTRAP inside ImageRenderer.cgImage.
+	const logZeroSwift = `import SwiftUI
+import Charts
+
+#Preview("Log Zero Trap") {
+    Chart {
+        LineMark(x: .value("X", 0), y: .value("Y", 0.0))
+        LineMark(x: .value("X", 1), y: .value("Y", 10.0))
+    }
+    .chartYScale(type: .log)
+    .frame(width: 300, height: 200)
+}
+
+#Preview("Healthy Chart") {
+    Chart {
+        LineMark(x: .value("X", 0), y: .value("Y", 1.0))
+        LineMark(x: .value("X", 1), y: .value("Y", 10.0))
+    }
+    .chartYScale(type: .log)
+    .frame(width: 300, height: 200)
+}
+`
+	swiftPath := filepath.Join(dir, "LogZero.swift")
+	if err := os.WriteFile(swiftPath, []byte(logZeroSwift), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Options{
+		CacheDir:        t.TempDir(),
+		RenderOnMain:    testDispatcher.Dispatch,
+		RenderWorkerExe: binPath,
+	})
+	client := mcp.NewClient(&mcp.Implementation{Name: "crash-test", Version: "0.0.1"}, nil)
+	st, ct := mcp.NewInMemoryTransports()
+	srvSess, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	// 1. Trapping preview returns a clean MCP tool error instead of killing the server.
+	trapRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files": []string{swiftPath},
+			"name":  "Log Zero Trap",
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(Log Zero Trap) transport error (server died?): %v", err)
+	}
+	if !trapRes.IsError {
+		t.Fatal("expected IsError=true when Swift Charts .log scale hits 0 value")
+	}
+	t.Logf("captured crash error cleanly: %s", extractText(trapRes))
+
+	// 2. Server is still alive on the same session and renders the healthy preview cleanly.
+	okRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files": []string{swiftPath},
+			"name":  "Healthy Chart",
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(Healthy Chart) after trap: %v", err)
+	}
+	if okRes.IsError {
+		t.Fatalf("render_preview(Healthy Chart) returned error: %s", extractText(okRes))
+	}
+	_ = extractImagePNG(t, okRes)
 }
 
 func extractText(res *mcp.CallToolResult) string {
