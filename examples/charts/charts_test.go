@@ -46,15 +46,22 @@ var chartFileSpecs = []chartFileSpec{
 			"Weekly Revenue Breakdown",
 		},
 	},
+	{
+		file: "InteractiveCharts.swift",
+		want: []string{
+			"Stock Scrubbing",
+			"Timeframe Switcher",
+		},
+	},
 }
 
 type renderedPreview struct {
-	file       string
-	index      int
-	wantName   string
-	gotName    string
-	pngPath    string
-	renderErr  error
+	file      string
+	index     int
+	wantName  string
+	gotName   string
+	pngPath   string
+	renderErr error
 }
 
 type compiledFileResult struct {
@@ -72,8 +79,8 @@ const (
 )
 
 var (
-	testResults   []compiledFileResult
-	testSetupErr  error
+	testResults  []compiledFileResult
+	testSetupErr error
 )
 
 func TestMain(m *testing.M) {
@@ -180,8 +187,8 @@ func TestChartsCompileAndRender(t *testing.T) {
 		}
 	}
 
-	if totalPreviews != 6 {
-		t.Fatalf("verified %d previews, want 6", totalPreviews)
+	if totalPreviews != 8 {
+		t.Fatalf("verified %d previews, want 8", totalPreviews)
 	}
 }
 
