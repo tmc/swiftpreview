@@ -65,6 +65,17 @@ var chartFileSpecs = []chartFileSpec{
 			"Surface Plot 3D",
 		},
 	},
+	{
+		file: "GenerativeCharts.swift",
+		want: []string{
+			"Fourier Epicycles",
+			"Game of Life",
+			"Mandelbrot Zoom",
+			"Lorenz Attractor 3D",
+			"Clifford Attractor",
+			"Op-Art Sectors",
+		},
+	},
 }
 
 type renderedPreview struct {

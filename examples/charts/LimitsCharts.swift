@@ -779,28 +779,35 @@ private struct SurfacePlotCard: View {
 
 #Preview("Function Plot Singularities") {
     FunctionPlotCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("100k Vectorized Points") {
     VectorizedScatterCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("Log-Scale Latency Heatmap") {
     LogHeatmapCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("Scrollable Decade") {
     ScrollableDecadeCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("Long-Tail Donut") {
     LongTailDonutCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("Annotation Overflow") {
     AnnotationOverflowCard()
+        .frame(width: 640, height: 420)
 }
 
 #Preview("Surface Plot 3D") {
     SurfacePlotCard()
+        .frame(width: 640, height: 420)
 }
