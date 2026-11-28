@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tmc/swiftpreview/skills"
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
@@ -23,95 +22,6 @@ const (
 	defaultScale       = 2.0
 	defaultColorScheme = "dark"
 )
-
-// SkillInfo describes an embedded skill exposed by list_skills.
-type SkillInfo struct {
-	Name        string `json:"name"`
-	PromptName  string `json:"prompt_name"`
-	URI         string `json:"uri"`
-	Description string `json:"description"`
-}
-
-// ListSkillsOutput is the structured output of list_skills.
-type ListSkillsOutput struct {
-	Skills []SkillInfo `json:"skills"`
-}
-
-// GetSkillInput is the input schema for get_skill.
-type GetSkillInput struct {
-	Name string `json:"name" jsonschema:"Skill name (e.g. preview-rules or preview_rules)"`
-}
-
-// GetSkillOutput is the structured output of get_skill.
-type GetSkillOutput struct {
-	Name        string `json:"name"`
-	PromptName  string `json:"prompt_name"`
-	URI         string `json:"uri"`
-	Description string `json:"description"`
-	Content     string `json:"content"`
-}
-
-func (st *state) registerSkillTools(s *mcp.Server) {
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "list_skills",
-		Title:       "List Skills",
-		Description: "List all baked-in SwiftUI preview, Swift, and Swift Charts skill guides.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, ListSkillsOutput, error) {
-		catalog := skills.Catalog()
-		out := ListSkillsOutput{Skills: make([]SkillInfo, 0, len(catalog))}
-		for _, sk := range catalog {
-			out.Skills = append(out.Skills, SkillInfo{
-				Name:        sk.Name,
-				PromptName:  skillPromptName(sk.Name),
-				URI:         skillURI(sk.Name),
-				Description: sk.Description,
-			})
-		}
-		return nil, out, nil
-	})
-
-	mcp.AddTool(s, &mcp.Tool{
-		Name:        "get_skill",
-		Title:       "Get Skill",
-		Description: "Read the full markdown contents of a baked-in skill by name.",
-	}, func(_ context.Context, _ *mcp.CallToolRequest, args GetSkillInput) (*mcp.CallToolResult, GetSkillOutput, error) {
-		name := strings.TrimSpace(args.Name)
-		if name == "" {
-			return nil, GetSkillOutput{}, fmt.Errorf("skill name is required")
-		}
-		canonical := resolveSkillName(name)
-		content, err := skills.Read(canonical)
-		if err != nil {
-			return nil, GetSkillOutput{}, err
-		}
-		desc := ""
-		for _, sk := range skills.Catalog() {
-			if sk.Name == canonical {
-				desc = sk.Description
-				break
-			}
-		}
-		return nil, GetSkillOutput{
-			Name:        canonical,
-			PromptName:  skillPromptName(canonical),
-			URI:         skillURI(canonical),
-			Description: desc,
-			Content:     content,
-		}, nil
-	})
-}
-
-func resolveSkillName(name string) string {
-	trimmed := strings.TrimSuffix(strings.TrimSpace(name), ".md")
-	if _, err := skills.Read(trimmed); err == nil {
-		return trimmed
-	}
-	dashed := strings.ReplaceAll(trimmed, "_", "-")
-	if _, err := skills.Read(dashed); err == nil {
-		return dashed
-	}
-	return trimmed
-}
 
 // PreviewInfo describes one discovered #Preview block.
 type PreviewInfo struct {

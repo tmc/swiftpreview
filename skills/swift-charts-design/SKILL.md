@@ -1,3 +1,8 @@
+---
+name: swift-charts-design
+description: "Design patterns for Swift Charts in SwiftUI: range capsules, intraday area and line charts, health ranges, donuts, and multi-series latency charts, with card typography, color contrast, and axis formatting. Use when building or polishing a chart with import Charts, or when a chart looks cluttered, clipped, or low contrast."
+---
+
 # Swift Charts Design Craft
 
 Use `import Charts` with `Identifiable` value types and deterministic sample data to produce publication-grade Apple HIG charts.

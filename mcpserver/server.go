@@ -15,14 +15,13 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/tmc/swiftpreview/skills"
 	"github.com/tmc/swiftui/preview"
 )
 
 const serverInstructions = `swiftpreview compiles, renders, and live-hosts unmodified SwiftUI #Preview files directly on macOS without Xcode.
 
 Recommended workflow:
-1. Read the baked-in skills first (via MCP prompts, swiftpreview://skills/<name> resources, or list_skills / get_skill tools) for preview rules, Swift conventions, and Swift Charts design guidance.
+1. Read the baked-in skills first (via MCP prompts, skill://<name>/SKILL.md resources (MCP Skills extension), or list_skills / get_skill tools) for preview rules, Swift conventions, and Swift Charts design guidance.
 2. Use edit_and_render to apply an edit, compile, and receive an inline PNG preview in a single round-trip (pass show_window: true when running with -window to also hot-reload the live interactive window with @State preserved). On compile failure, full swiftc diagnostics are returned immediately so you can fix and retry.
 3. Use show_preview to display or switch previews in the live interactive macOS window without saving a PNG.
 4. Use render_all_previews to snapshot every #Preview block in a file set at once.
@@ -115,6 +114,8 @@ type state struct {
 
 // NewServer constructs a configured MCP server with preview tools and all
 // embedded skills registered as MCP prompts, resources, and tools.
+// It declares the MCP Skills extension, whose methods are answered by
+// [SkillsTransport]; serve it over a transport wrapped with that function.
 func NewServer(opts Options) *mcp.Server {
 	if opts.Name == "" {
 		opts.Name = "swiftpreview"
@@ -123,16 +124,18 @@ func NewServer(opts Options) *mcp.Server {
 		opts.Version = "0.1.0"
 	}
 
+	caps := &mcp.ServerCapabilities{
+		Tools:     &mcp.ToolCapabilities{},
+		Prompts:   &mcp.PromptCapabilities{},
+		Resources: &mcp.ResourceCapabilities{},
+	}
+	caps.AddExtension(skillsExtension, nil)
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    opts.Name,
 		Version: opts.Version,
 	}, &mcp.ServerOptions{
 		Instructions: serverInstructions,
-		Capabilities: &mcp.ServerCapabilities{
-			Tools:     &mcp.ToolCapabilities{},
-			Prompts:   &mcp.PromptCapabilities{},
-			Resources: &mcp.ResourceCapabilities{},
-		},
+		Capabilities: caps,
 	})
 
 	st := &state{
@@ -151,63 +154,6 @@ func (st *state) runOnMain(fn func()) {
 		return
 	}
 	fn()
-}
-
-func (st *state) registerSkills(s *mcp.Server) {
-	catalog := skills.Catalog()
-
-	for _, sk := range catalog {
-		skill := sk
-		promptName := skillPromptName(skill.Name)
-		uri := skillURI(skill.Name)
-
-		s.AddPrompt(&mcp.Prompt{
-			Name:        promptName,
-			Title:       skill.Name,
-			Description: skill.Description,
-		}, func(_ context.Context, _ *mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
-			content, err := skills.Read(skill.Name)
-			if err != nil {
-				return nil, err
-			}
-			return &mcp.GetPromptResult{
-				Description: skill.Description,
-				Messages: []*mcp.PromptMessage{{
-					Role:    "user",
-					Content: &mcp.TextContent{Text: content},
-				}},
-			}, nil
-		})
-
-		s.AddResource(&mcp.Resource{
-			URI:         uri,
-			Name:        skill.Name,
-			Description: skill.Description,
-			MIMEType:    "text/markdown",
-		}, func(_ context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-			content, err := skills.Read(skill.Name)
-			if err != nil {
-				return nil, mcp.ResourceNotFoundError(req.Params.URI)
-			}
-			return &mcp.ReadResourceResult{
-				Contents: []*mcp.ResourceContents{{
-					URI:      uri,
-					MIMEType: "text/markdown",
-					Text:     content,
-				}},
-			}, nil
-		})
-	}
-
-	st.registerSkillTools(s)
-}
-
-func skillPromptName(name string) string {
-	return strings.ReplaceAll(name, "-", "_")
-}
-
-func skillURI(name string) string {
-	return "swiftpreview://skills/" + name
 }
 
 func (st *state) loadBundle(files []string) (bundle *preview.Bundle, compileMS int64, cached bool, err error) {
