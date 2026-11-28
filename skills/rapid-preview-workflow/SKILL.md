@@ -1,6 +1,6 @@
 ---
 name: rapid-preview-workflow
-description: "The edit, render, inspect loop for iterating on SwiftUI views with the swiftpreview MCP tools (edit_and_render, render_preview, render_all_previews), plus a visual inspection checklist. Use when starting UI work on a .swift file with swiftpreview, or when deciding which tool to call next."
+description: "The edit, render, inspect loop for iterating on SwiftUI views with the swiftpreview MCP tools (edit_and_render, render_preview, render_all_previews), interactive click, hover, drag, and OCR testing of the live preview window with the ax_* tools, plus a visual inspection checklist. Use when starting UI work on a .swift file with swiftpreview, when testing how a preview responds to input, or when deciding which tool to call next."
 ---
 
 # Rapid Visual Iteration Workflow with swiftpreview
@@ -25,6 +25,26 @@ description: "The edit, render, inspect loop for iterating on SwiftUI views with
 | `render_all_previews` | Render every `#Preview` in a file in one call — ideal for verifying Light and Dark appearances or multiple states together. |
 | `edit_and_render` | Apply a targeted edit to a Swift file and immediately re-render the chosen preview in a single cycle. |
 | `get_skill` | Read a built-in skill document (`preview-rules`, `swift-conventions`, `swift-charts-design`, `rapid-preview-workflow`). |
+| `show_preview` | Display or switch the `#Preview` in the live window (`swiftpreview mcp -window`), hot-patching in place to keep `@State`. |
+
+## Interactive testing in the live window
+
+A PNG shows one frame. To check behavior (a button toggles state, a hover shows a chart tooltip, a drag moves a selection), run `swiftpreview mcp -window` and drive the live preview with the `ax_*` accessibility tools.
+
+The window belongs to the swiftpreview server process. Pass `app` as the server's PID (given in the server instructions) to every `ax_*` call, and `window: "swiftpreview"` to scope lookups to the preview window.
+
+1. **Show the preview**: call `show_preview` or `edit_and_render` so the window shows the preview under test.
+2. **Read the structure**: call `ax_tree` or `ax_snapshot` to see roles, labels, and frames; `ax_find` locates one element. Add `.accessibilityLabel` or `.accessibilityIdentifier` to views that are hard to find.
+3. **Act**:
+   - by element: `ax_click`, `ax_double_click`, `ax_type`, `ax_set_value`, `ax_perform_action`, `ax_scroll`, `ax_drag`;
+   - by point in the window (charts, canvases, custom gestures): `ax_window_click`, `ax_window_hover`, `ax_window_drag`, `ax_window_drag_path`;
+   - by visible text: `ax_ocr_click`, `ax_ocr_hover`.
+4. **Verify**: `ax_ocr` reads rendered text (chart labels, tooltip values); `ax_screenshot` or `ax_appshot` captures the window; `ax_action_screenshot` and `ax_ocr_action_diff` perform one action and report what changed.
+5. **Iterate**: fix the source with `edit_and_render`; the window hot-reloads, keeping `@State` when it can, so repeat step 3 to confirm.
+
+Point coordinates for the `ax_window_*` tools are measured from the window's top-left corner, title bar included; `ax_ocr` reports text positions in the same space, so its results can be passed straight to `ax_window_click` or `ax_window_hover`.
+
+The `ax_*` tools fail until the app that launched swiftpreview (the terminal or MCP client) has Accessibility permission in System Settings > Privacy & Security > Accessibility; screenshots and OCR also need Screen Recording permission. Report that to the user instead of retrying. Pass `-ax=false` to run without these tools.
 
 ## Visual inspection checklist
 

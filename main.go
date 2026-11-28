@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	swiftpreview mcp [-window] [-cache-dir dir] [file.swift ...]
+//	swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [file.swift ...]
 //	swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
 //	swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
 //	swiftpreview list [-json] <file.swift ...>
@@ -73,7 +73,7 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  swiftpreview mcp [-window] [-cache-dir dir] [file.swift ...]
+  swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [file.swift ...]
   swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
   swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
   swiftpreview list [-json] <file.swift ...>
@@ -86,10 +86,11 @@ func runMCP(args []string) {
 	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
 	showWindow := fs.Bool("window", false, "open a live interactive macOS preview window synced with MCP calls")
 	schemeName := fs.String("scheme", "dark", "initial window color scheme: dark or light")
+	axTools := fs.Bool("ax", true, "with -window, register ax_* accessibility tools (click, hover, drag, tree, OCR, screenshot) for the live window")
 	_ = fs.Parse(args)
 
 	if *showWindow {
-		runMCPWithWindow(*cacheDir, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", fs.Args())
+		runMCPWithWindow(*cacheDir, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", *axTools, fs.Args())
 		return
 	}
 
@@ -120,7 +121,7 @@ func runMCP(args []string) {
 	})
 }
 
-func runMCPWithWindow(cacheDir string, dark bool, initialFiles []string) {
+func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string) {
 	ui.Main(func() {
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
 		if len(initialFiles) > 0 {
@@ -137,6 +138,7 @@ func runMCPWithWindow(cacheDir string, dark bool, initialFiles []string) {
 			},
 			OnShowPreview:  win.ShowBundle,
 			AutoShowWindow: true,
+			AXTools:        axTools,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
