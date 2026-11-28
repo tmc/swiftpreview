@@ -292,6 +292,19 @@ func runRender(args []string) error {
 		return fmt.Errorf("render: at least one .swift file is required")
 	}
 	if *showWindow {
+		// -window opens an interactive window and runs until it is
+		// closed; it writes no PNGs. Reject PNG flags rather than
+		// silently ignoring them, which looks like a hang.
+		var pngFlags []string
+		fs.Visit(func(f *flag.Flag) {
+			switch f.Name {
+			case "out", "json", "width", "height", "scale":
+				pngFlags = append(pngFlags, "-"+f.Name)
+			}
+		})
+		if len(pngFlags) > 0 {
+			return fmt.Errorf("render: -window opens an interactive window and writes no PNGs; drop %s or drop -window", strings.Join(pngFlags, ", "))
+		}
 		return runShow(append([]string{"-scheme", *schemeName}, files...))
 	}
 	if *width <= 0 || *height <= 0 || *scale <= 0 {
