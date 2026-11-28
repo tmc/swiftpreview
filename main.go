@@ -43,6 +43,10 @@ func main() {
 	cmd := os.Args[1]
 	args := os.Args[2:]
 
+	if err := claimStdout(); err != nil {
+		log.Fatal(err)
+	}
+
 	switch cmd {
 	case "mcp", "-mcp", "--mcp":
 		runMCP(args)
@@ -115,7 +119,7 @@ func runMCP(args []string) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			runErr = srv.Run(ctx, mcpserver.SkillsTransport(&mcp.StdioTransport{}))
+			runErr = srv.Run(ctx, mcpserver.SkillsTransport(&mcp.IOTransport{Reader: os.Stdin, Writer: stdout}))
 			disp.Stop()
 		}()
 
@@ -156,7 +160,7 @@ func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string
 		defer cancel()
 
 		go func() {
-			if err := srv.Run(ctx, mcpserver.SkillsTransport(&mcp.StdioTransport{})); err != nil && !errors.Is(err, context.Canceled) {
+			if err := srv.Run(ctx, mcpserver.SkillsTransport(&mcp.IOTransport{Reader: os.Stdin, Writer: stdout})); err != nil && !errors.Is(err, context.Canceled) {
 				log.Printf("swiftpreview mcp: %v", err)
 			}
 			cancel()
@@ -258,12 +262,12 @@ func runList(args []string) error {
 				Line:     e.Line,
 			})
 		}
-		enc := json.NewEncoder(os.Stdout)
+		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
 	}
 
-	tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "INDEX\tNAME\tLOCATION")
 	for i, e := range entries {
 		fmt.Fprintf(tw, "%d\t%s\t%s\n", i, e.Name, e.Location())
@@ -349,7 +353,7 @@ func runRender(args []string) error {
 		}
 
 		if *asJSON {
-			enc := json.NewEncoder(os.Stdout)
+			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")
 			retErr = enc.Encode(mcpserver.RenderAllPreviewsOutput{
 				CompileMS: compileMS,
@@ -360,7 +364,7 @@ func runRender(args []string) error {
 			return
 		}
 
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "INDEX\tNAME\tRENDER_MS\tPNG")
 		for _, r := range results {
 			target := r.PNGPath
@@ -413,7 +417,7 @@ func runRenderDylib(args []string) error {
 
 func runSkills(args []string) error {
 	if len(args) == 0 {
-		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
+		tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "NAME\tDESCRIPTION")
 		for _, sk := range skills.Catalog() {
 			fmt.Fprintf(tw, "%s\t%s\n", sk.Name, sk.Description)
@@ -428,7 +432,7 @@ func runSkills(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Println(content)
+	fmt.Fprintln(stdout, content)
 	return nil
 }
 
