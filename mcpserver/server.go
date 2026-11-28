@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -155,10 +156,11 @@ func NewServer(opts Options) *mcp.Server {
 	st.registerSkills(s)
 	st.registerPreviewTools(s)
 	if opts.AXTools {
-		// axTools is a fixed list of known tools (see TestAXTools),
-		// so an error here is a programming mistake.
+		// axTools is a fixed list of known tools (see TestAXTools), so
+		// this fails only on a programming mistake. Serve the preview
+		// tools without them rather than failing the whole server.
 		if err := registerAXTools(s); err != nil {
-			panic("mcpserver: " + err.Error())
+			log.Printf("mcpserver: %v", err)
 		}
 	}
 	return s
