@@ -1,3 +1,70 @@
-# SwiftUI Preview Rules
+# SwiftUI Preview Rules for swiftpreview
 
-Placeholder skill (to be authored by skills-author).
+## Macro syntax
+
+Always use the `#Preview` macro. Never use the deprecated `PreviewProvider` protocol.
+
+```swift
+#Preview("Revenue Card") {
+    RevenueCardView(metrics: .sample)
+        .frame(width: 360, height: 240)
+        .padding()
+}
+```
+
+- Give every `#Preview` block a distinct, descriptive title when a file contains multiple previews so `list_previews` and `render_preview` can target each one unambiguously.
+- Add `@available` only when using `@Previewable`.
+
+## How swiftpreview compiles and discovers previews
+
+- `swiftpreview` compiles Swift files directly with `swift-frontend` + `ld` into a loadable `.dylib` (no Xcode or `xcodebuild`).
+- Previews are discovered by scanning `__TEXT,__swift5_proto` for `PreviewRegistry` conformances emitted by `#Preview`.
+- Keep preview files self-contained and import only Apple system frameworks (`SwiftUI`, `Charts`, `Foundation`, `Observation`, `AppKit`) or modules explicitly passed to the build.
+
+## Hot-patch vs. full reload
+
+`swiftpreview` compiles with `-enable-implicit-dynamic` and hosts views via `DebugReplaceableView` so live edits patch in place when possible:
+
+- **Hot-patch (preserves `@State`)**: changes inside `var body`, view modifiers, colors, typography, padding, spacing, helper methods, and layout adjustments.
+- **Full reload (resets `@State` cleanly)**: adding, removing, or reordering `@State` or stored properties; changing struct/enum memory layout; adding, removing, or renaming `#Preview` blocks; or changing protocol conformances.
+
+## Framing and sizing for crisp PNG snapshots
+
+- Set an explicit `.frame(width: ..., height: ...)` (or a fixed width with `.fixedSize(horizontal: false, vertical: true)`) and `.padding()` on the root preview view so offscreen snapshots have predictable bounds and zero edge clipping.
+- Avoid unbounded `GeometryReader` or `Spacer()` without an enclosing frame.
+- Give standalone cards an explicit surface background (for example `.background(.background)` or a defined container color) so borders and shadows read clearly in snapshots.
+
+## Dark and light mode testing
+
+Test both appearances explicitly rather than relying on host system appearance:
+
+```swift
+#Preview("Light") {
+    MetricCard()
+        .frame(width: 360)
+        .padding()
+        .preferredColorScheme(.light)
+}
+
+#Preview("Dark") {
+    MetricCard()
+        .frame(width: 360)
+        .padding()
+        .preferredColorScheme(.dark)
+}
+```
+
+Use semantic colors (`.primary`, `.secondary`, `.background`) or adaptive colors so contrast holds in both color schemes.
+
+## Wrapping rules
+
+- Wrap in `NavigationStack` **only** if the view uses `.navigation*` modifiers, `NavigationLink`, or `.toolbar*`.
+- Wrap in `List` **only** if the view uses `.listRow*`, `.listSection*`, `.listItemTint`, `.selectionDisabled`, or represents a list row.
+- Otherwise, preview the view directly.
+
+## Mock data and bindings
+
+- Keep sample data deterministic: avoid `Date.now` drift or `Int.random` flicker between renders.
+- Provide ~5 realistic entries for list or collection views.
+- Use `@Previewable @State` for `@Binding` parameters (or a small `private` wrapper view if targeting older OS versions).
+- Prefer SF Symbols (`Image(systemName:)`) over unbundled asset-catalog image names.
