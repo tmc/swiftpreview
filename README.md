@@ -15,6 +15,7 @@ CGO_ENABLED=0 go build -o swiftpreview .
 swiftpreview mcp
 
 # Run the MCP server with a live interactive macOS preview window synced to MCP edits
+# (also registers ax_* accessibility tools for driving the window; -ax=false omits them)
 swiftpreview mcp -window examples/charts/WeatherAndStocksCharts.swift
 
 # Open the live interactive macOS preview window directly (auto-reloads on save, preserves @State)
@@ -58,6 +59,24 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 | `show_preview` | Compile and display (or hot-patch in place preserving `@State`) a `#Preview` in the live macOS window (`swiftpreview mcp -window`). |
 | `list_skills` | List all embedded SwiftUI/Swift/Charts skill guides. |
 | `get_skill` | Read the full markdown content of an embedded skill by name. |
+
+### Accessibility tools for the live window
+
+With `swiftpreview mcp -window`, the server also registers a subset of the [axmcp](https://github.com/tmc/axmcp) accessibility tools so an agent can click, hover, drag, type into, read, and capture the live preview, for example to check that a button toggles `@State` or that a chart shows a tooltip on hover. Pass `-ax=false` to leave them out.
+
+The preview window belongs to the `swiftpreview` process, so every `ax_*` call targets it with `app` set to the server's PID (the server instructions include it). Set `window: "swiftpreview"` to scope a lookup to the preview window.
+
+| Purpose | Tools |
+| --- | --- |
+| Inspect | `ax_tree`, `ax_find`, `ax_snapshot`, `ax_focus`, `ax_list_windows` |
+| Act on elements | `ax_click`, `ax_double_click`, `ax_type`, `ax_set_value`, `ax_perform_action`, `ax_scroll`, `ax_drag` |
+| Act on window points | `ax_window_click`, `ax_window_hover`, `ax_window_drag`, `ax_window_drag_path`, `ax_window_raise` |
+| Read text | `ax_ocr`, `ax_ocr_diff`, `ax_ocr_click`, `ax_ocr_hover`, `ax_ocr_action_diff` |
+| Capture | `ax_screenshot`, `ax_appshot`, `ax_action_screenshot` |
+
+Not registered: app enumeration and pipelines (`ax_apps`, `ax_pipe`), menus and key combinations that could quit or close the server's window (`ax_menu`, `ax_menu_read`, `ax_keystroke`), window move, close, and minimize (`ax_window_move`, `ax_window_action`), and zoom gestures (`ax_zoom`, `ax_pinch`). The registered tools still accept any `app`, so they are not confined to the preview window; target it by PID rather than by name, since a name lookup falls back to matching window titles and could pick a terminal or editor window titled `swiftpreview`.
+
+The tools need Accessibility permission (System Settings > Privacy & Security > Accessibility) for the app that launches `swiftpreview`, such as your terminal or MCP client. Screenshots and OCR also need Screen Recording permission.
 
 ## Baked-in Skills
 

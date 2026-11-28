@@ -46,6 +46,11 @@ type Options struct {
 	// AutoShowWindow causes render_preview and edit_and_render to update the
 	// live window automatically whenever OnShowPreview is configured.
 	AutoShowWindow bool
+	// AXTools registers a subset of the axmcp accessibility tools (ax_click,
+	// ax_tree, ax_ocr, ax_screenshot, and others) for driving the live
+	// window, and adds instructions for targeting it. The window must be
+	// owned by the server process.
+	AXTools bool
 }
 
 // MainDispatcher serializes callbacks onto a dedicated main-thread loop
@@ -130,11 +135,15 @@ func NewServer(opts Options) *mcp.Server {
 		Resources: &mcp.ResourceCapabilities{},
 	}
 	caps.AddExtension(skillsExtension, nil)
+	instructions := serverInstructions
+	if opts.AXTools {
+		instructions += axInstructions()
+	}
 	s := mcp.NewServer(&mcp.Implementation{
 		Name:    opts.Name,
 		Version: opts.Version,
 	}, &mcp.ServerOptions{
-		Instructions: serverInstructions,
+		Instructions: instructions,
 		Capabilities: caps,
 	})
 
@@ -145,6 +154,13 @@ func NewServer(opts Options) *mcp.Server {
 
 	st.registerSkills(s)
 	st.registerPreviewTools(s)
+	if opts.AXTools {
+		// axTools is a fixed list of known tools (see TestAXTools),
+		// so an error here is a programming mistake.
+		if err := registerAXTools(s); err != nil {
+			panic("mcpserver: " + err.Error())
+		}
+	}
 	return s
 }
 
