@@ -131,6 +131,7 @@ func runMCP(args []string) {
 func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string) {
 	exe, _ := os.Executable()
 	ui.Main(func() {
+		applyAppAppearance(dark)
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
 		if len(initialFiles) > 0 {
 			_ = win.reload()
@@ -201,6 +202,7 @@ func runShow(args []string) error {
 
 	var retErr error
 	ui.Main(func() {
+		applyAppAppearance(dark)
 		win := newLiveWindow(files, *cacheDir, dark, *watch)
 		_ = win.reload()
 		if *index > 0 {

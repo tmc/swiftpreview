@@ -10,9 +10,35 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ebitengine/purego/objc"
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
+
+// applyAppAppearance sets NSApplication.sharedApplication.appearance so the
+// native macOS window titlebar, backing surface, and scrollbars match the
+// requested dark/light scheme (preventing white-on-white chrome when toggling
+// dark mode on a light-mode system).
+func applyAppAppearance(dark bool) {
+	name := "NSAppearanceNameAqua"
+	if dark {
+		name = "NSAppearanceNameDarkAqua"
+	}
+	set := func() {
+		nsStr := objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("stringWithUTF8String:"), name)
+		app := objc.ID(objc.GetClass("NSApplication")).Send(objc.RegisterName("sharedApplication"))
+		if app == 0 {
+			return
+		}
+		appearance := objc.ID(objc.GetClass("NSAppearance")).Send(objc.RegisterName("appearanceNamed:"), nsStr)
+		if appearance != 0 {
+			app.Send(objc.RegisterName("setAppearance:"), appearance)
+		}
+	}
+	if err := ui.RunOnMain(set); err != nil {
+		set()
+	}
+}
 
 type liveWindow struct {
 	files         []string
@@ -99,6 +125,7 @@ func (w *liveWindow) ShowBundle(b *preview.Bundle, index int, dark bool) (bool, 
 			w.status.Set(fmt.Sprintf("%d previews", len(entries)))
 		}
 	})
+	applyAppAppearance(dark)
 	if hotPatched {
 		_ = preview.InvalidateAllGraphs()
 	}
@@ -237,14 +264,24 @@ func (w *liveWindow) view() ui.View {
 		entries = b.Entries()
 	}
 
-	sidebarRows := make([]ui.Viewable, 0, len(entries)+2)
-	sidebarRows = append(sidebarRows,
-		ui.HStack(
-			ui.ImageSystem("eye.fill").ForegroundStyle(ui.ColorBlue),
-			ui.Text("Previews").Font(ui.FontHeadline),
-			ui.Spacer(),
-		).Spacing(6).PaddingEdges(ui.EdgeBottom, 6),
-	)
+	sidebarBg := ui.ColorRGB(0.95, 0.95, 0.96)
+	detailBg := ui.ColorWhite
+	scheme := ui.ColorSchemeLight
+	schemeIcon := "sun.max.fill"
+	if dark {
+		sidebarBg = ui.ColorRGB(0.13, 0.13, 0.15)
+		detailBg = ui.ColorRGB(0.10, 0.10, 0.11)
+		scheme = ui.ColorSchemeDark
+		schemeIcon = "moon.fill"
+	}
+
+	sidebarHeader := ui.HStack(
+		ui.ImageSystem("eye.fill").ForegroundStyle(ui.ColorBlue),
+		ui.Text("Previews").Font(ui.FontHeadline),
+		ui.Spacer(),
+	).Spacing(6).PaddingEdges(ui.EdgeHorizontal, 12).PaddingEdges(ui.EdgeTop, 12).PaddingEdges(ui.EdgeBottom, 6)
+
+	sidebarListRows := make([]ui.Viewable, 0, len(entries)+1)
 	for i, entry := range entries {
 		idx := i
 		active := idx == sel
@@ -256,34 +293,37 @@ func (w *liveWindow) view() ui.View {
 			ui.Spacer(),
 		).PaddingEdges(ui.EdgeHorizontal, 10).PaddingEdges(ui.EdgeVertical, 8).FillWidth()
 		if active {
-			row = row.BackgroundColor(ui.ColorBlue.Opacity(0.22)).CornerRadius(8)
+			row = row.BackgroundColor(ui.ColorBlue.Opacity(0.28)).CornerRadius(8)
 		}
-		sidebarRows = append(sidebarRows,
+		sidebarListRows = append(sidebarListRows,
 			ui.ButtonView(row, func() { w.selected.Set(idx) }).
 				ButtonStyle(ui.ButtonStylePlain),
 		)
 	}
 	if len(entries) == 0 {
-		sidebarRows = append(sidebarRows,
+		sidebarListRows = append(sidebarListRows,
 			ui.Text("No #Preview loaded yet.").
 				Font(ui.FontCaption).
 				ForegroundStyleNamed("secondary"),
 		)
 	}
-	sidebarRows = append(sidebarRows, ui.Spacer())
 
-	sidebar := ui.VStack(sidebarRows...).
-		Alignment(ui.HorizontalLeading).
-		Spacing(4).
-		Padding(12).
-		FrameWidth(230)
-
-	scheme := ui.ColorSchemeLight
-	schemeIcon := "sun.max.fill"
-	if dark {
-		scheme = ui.ColorSchemeDark
-		schemeIcon = "moon.fill"
-	}
+	sidebar := ui.VStack(
+		sidebarHeader,
+		ui.ScrollView(
+			ui.VStack(sidebarListRows...).
+				Alignment(ui.HorizontalLeading).
+				Spacing(4).
+				PaddingEdges(ui.EdgeHorizontal, 10).
+				PaddingEdges(ui.EdgeBottom, 12).
+				FillWidth(),
+		).Axes(ui.AxisVertical),
+	).Alignment(ui.HorizontalLeading).
+		Spacing(0).
+		FrameWidth(230).
+		FillHeight().
+		BackgroundColor(sidebarBg).
+		Clipped()
 
 	statusIcon := "checkmark.circle.fill"
 	statusIconColor := ui.ColorGreen
@@ -336,7 +376,11 @@ func (w *liveWindow) view() ui.View {
 		ui.Spacer(),
 		statusView,
 		liveToggle,
-		ui.ButtonView(ui.ImageSystem(schemeIcon), func() { ui.ToggleState(w.darkMode) }).
+		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
+			nextDark := !w.darkMode.Peek()
+			w.darkMode.Set(nextDark)
+			applyAppAppearance(nextDark)
+		}).
 			ButtonStyle(ui.ButtonStyleBorderless).
 			Help("Toggle Light / Dark appearance"),
 		ui.ButtonView(ui.ImageSystem("arrow.clockwise"), w.reloadAsync).
@@ -357,15 +401,17 @@ func (w *liveWindow) view() ui.View {
 				Padding(16),
 		).FillSize()
 	case sel >= 0 && sel < len(entries):
-		stage = ui.VStack(
-			ui.Spacer(),
-			ui.HStack(
+		stage = ui.ScrollView(
+			ui.VStack(
 				ui.Spacer(),
-				entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel)),
+				ui.HStack(
+					ui.Spacer(),
+					entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel)),
+					ui.Spacer(),
+				),
 				ui.Spacer(),
-			),
-			ui.Spacer(),
-		).FillSize()
+			).Padding(16),
+		).Axes(ui.AxisHorizontal | ui.AxisVertical).FillSize()
 	default:
 		stage = ui.VStack(
 			ui.Spacer(),
@@ -412,7 +458,7 @@ func (w *liveWindow) view() ui.View {
 		toolbar,
 		ui.Divider(),
 		stage,
-	).Spacing(0).FillSize()
+	).Spacing(0).FillSize().BackgroundColor(detailBg)
 
 	// HStack split keeps the preview in the same SwiftUI AttributeGraph across
 	// Go state updates so @State stays intact during TX hot-patching.
@@ -420,7 +466,7 @@ func (w *liveWindow) view() ui.View {
 		sidebar,
 		ui.Divider(),
 		detail,
-	).Spacing(0).FillSize().ColorScheme(scheme)
+	).Spacing(0).FillSize().BackgroundColor(detailBg).ColorScheme(scheme)
 }
 
 func formatDuration(d time.Duration) string {
