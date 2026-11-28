@@ -52,6 +52,11 @@ type Options struct {
 	// window, and adds instructions for targeting it. The window must be
 	// owned by the server process.
 	AXTools bool
+	// MainThread runs fn on the main thread of the app that owns the live
+	// window and waits for it to return, as swiftui.RunOnMain does.
+	// AXTools needs it for the tools that act on the window (ax_click,
+	// ax_window_raise, and others); without it those tools return errors.
+	MainThread func(fn func()) error
 }
 
 // MainDispatcher serializes callbacks onto a dedicated main-thread loop
@@ -162,6 +167,7 @@ func NewServer(opts Options) *mcp.Server {
 		if err := registerAXTools(s); err != nil {
 			log.Printf("mcpserver: %v", err)
 		}
+		s.AddReceivingMiddleware(st.axMainThread)
 	}
 	return s
 }

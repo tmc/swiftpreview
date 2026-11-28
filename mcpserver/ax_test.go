@@ -4,6 +4,7 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"strings"
@@ -21,12 +22,22 @@ func TestAXTools(t *testing.T) {
 	if len(got) != len(axTools) {
 		t.Errorf("ResolveTools returned %d tools, want %d (duplicates in axTools?)", len(got), len(axTools))
 	}
+	registered := make(map[string]bool)
+	for _, tool := range axTools {
+		registered[string(tool)] = true
+	}
+	for name := range axMainThreadTools {
+		if !registered[name] {
+			t.Errorf("axMainThreadTools lists %s, which is not in axTools", name)
+		}
+	}
 }
 
 func TestServerAXTools(t *testing.T) {
 	excluded := []string{
 		"ax_apps", "ax_pipe", "ax_menu", "ax_menu_read", "ax_keystroke",
 		"ax_window_move", "ax_window_action", "ax_zoom", "ax_pinch",
+		"ax_action_screenshot", "ax_ocr_action_diff",
 	}
 	tests := []struct {
 		name string
@@ -78,6 +89,95 @@ func TestServerAXTools(t *testing.T) {
 			pid := `app: "` + strconv.Itoa(os.Getpid()) + `"`
 			if strings.Contains(instr, pid) != tt.ax {
 				t.Errorf("instructions mention %s = %v, want %v", pid, !tt.ax, tt.ax)
+			}
+		})
+	}
+}
+
+func TestAXMainThread(t *testing.T) {
+	errNoApp := errors.New("no app")
+	tests := []struct {
+		name     string
+		tool     string
+		main     func(calls *int) func(func()) error
+		wantCall int
+		wantText string // substring of an error result, or "" to skip
+	}{
+		{
+			name:     "no main thread",
+			tool:     "ax_window_raise",
+			wantText: "needs the main thread",
+		},
+		{
+			name: "main thread fails",
+			tool: "ax_window_raise",
+			main: func(calls *int) func(func()) error {
+				return func(func()) error { *calls++; return errNoApp }
+			},
+			wantCall: 1,
+			wantText: "no app",
+		},
+		{
+			name: "action tool hops",
+			tool: "ax_perform_action",
+			main: func(calls *int) func(func()) error {
+				return func(fn func()) error { *calls++; fn(); return nil }
+			},
+			wantCall: 1,
+		},
+		{
+			name: "read tool stays",
+			tool: "ax_focus",
+			main: func(calls *int) func(func()) error {
+				return func(fn func()) error { *calls++; fn(); return nil }
+			},
+			wantCall: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			calls := 0
+			opts := Options{CacheDir: t.TempDir(), AXTools: true}
+			if tt.main != nil {
+				opts.MainThread = tt.main(&calls)
+			}
+			srv := NewServer(opts)
+			client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.0.1"}, nil)
+			st, ct := mcp.NewInMemoryTransports()
+			ss, err := srv.Connect(ctx, SkillsTransport(st), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ss.Close()
+			cs, err := client.Connect(ctx, ct, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cs.Close()
+
+			// App "0" matches no process, so the tools fail without
+			// touching any real window.
+			res, err := cs.CallTool(ctx, &mcp.CallToolParams{
+				Name:      tt.tool,
+				Arguments: map[string]any{"app": "0", "contains": "x", "action": "AXPress"},
+			})
+			if err != nil {
+				t.Fatalf("CallTool(%s): %v", tt.tool, err)
+			}
+			if calls != tt.wantCall {
+				t.Errorf("MainThread calls = %d, want %d", calls, tt.wantCall)
+			}
+			if tt.wantText != "" {
+				var text string
+				for _, c := range res.Content {
+					if tc, ok := c.(*mcp.TextContent); ok {
+						text += tc.Text
+					}
+				}
+				if !res.IsError || !strings.Contains(text, tt.wantText) {
+					t.Errorf("result = %v %q, want error containing %q", res.IsError, text, tt.wantText)
+				}
 			}
 		})
 	}

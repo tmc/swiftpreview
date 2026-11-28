@@ -71,8 +71,8 @@ The preview window belongs to the `swiftpreview` process, so every `ax_*` call t
 | Inspect | `ax_tree`, `ax_find`, `ax_snapshot`, `ax_focus`, `ax_list_windows` |
 | Act on elements | `ax_click`, `ax_double_click`, `ax_type`, `ax_set_value`, `ax_perform_action`, `ax_scroll`, `ax_drag` |
 | Act on window points | `ax_window_click`, `ax_window_hover`, `ax_window_drag`, `ax_window_drag_path`, `ax_window_raise` |
-| Read text | `ax_ocr`, `ax_ocr_diff`, `ax_ocr_click`, `ax_ocr_hover`, `ax_ocr_action_diff` |
-| Capture | `ax_screenshot`, `ax_appshot`, `ax_action_screenshot` |
+| Read text | `ax_ocr`, `ax_ocr_diff`, `ax_ocr_click`, `ax_ocr_hover` |
+| Capture | `ax_screenshot`, `ax_appshot` |
 
 Not registered: app enumeration and pipelines (`ax_apps`, `ax_pipe`), menus and key combinations that could quit or close the server's window (`ax_menu`, `ax_menu_read`, `ax_keystroke`), window move, close, and minimize (`ax_window_move`, `ax_window_action`), and zoom gestures (`ax_zoom`, `ax_pinch`). The registered tools still accept any `app`, so they are not confined to the preview window; target it by PID rather than by name, since a name lookup falls back to matching window titles and could pick a terminal or editor window titled `swiftpreview`.
 

@@ -139,6 +139,7 @@ func runMCPWithWindow(cacheDir string, dark, axTools bool, initialFiles []string
 			OnShowPreview:  win.ShowBundle,
 			AutoShowWindow: true,
 			AXTools:        axTools,
+			MainThread:     ui.RunOnMain,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
