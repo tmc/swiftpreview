@@ -1,0 +1,473 @@
+//go:build darwin && arm64
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	ui "github.com/tmc/swiftui"
+	"github.com/tmc/swiftui/preview"
+)
+
+type liveWindow struct {
+	files         []string
+	cacheDir      string
+	mu            sync.Mutex
+	baseBundle    *preview.Bundle
+	reloadSeq     atomic.Int64
+	swapSeq       atomic.Int64
+	reloading     atomic.Bool
+	pendingReload atomic.Bool
+
+	bundle      *ui.State[*preview.Bundle]
+	selected    *ui.State[int]
+	darkMode    *ui.State[bool]
+	watching    *ui.State[bool]
+	isReloading *ui.State[bool]
+	justUpdated *ui.State[bool]
+	status      *ui.State[string]
+	loadError   *ui.State[string]
+}
+
+func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindow {
+	initialStatus := "Waiting for MCP show_preview…"
+	if len(files) > 0 {
+		initialStatus = "Compiling…"
+	}
+	return &liveWindow{
+		files:       files,
+		cacheDir:    cacheDir,
+		bundle:      ui.NewState[*preview.Bundle](nil),
+		selected:    ui.NewState(0),
+		darkMode:    ui.NewState(dark),
+		watching:    ui.NewState(watch),
+		isReloading: ui.NewState(false),
+		justUpdated: ui.NewState(false),
+		status:      ui.NewState(initialStatus),
+		loadError:   ui.NewState(""),
+	}
+}
+
+func animateWindowState(anim ui.Animation, update func()) {
+	if err := ui.WithAnimation(anim, update); err != nil {
+		update()
+	}
+}
+
+// ShowBundle displays b in the live window, hot-patching in place when b is
+// compatible with the currently loaded bundle so @State stays intact.
+func (w *liveWindow) ShowBundle(b *preview.Bundle, index int, dark bool) (bool, error) {
+	if b == nil {
+		return false, fmt.Errorf("nil preview bundle")
+	}
+	w.mu.Lock()
+	hotPatched := false
+	if w.baseBundle != nil && w.baseBundle.CanHotPatch(b) {
+		if n, err := w.baseBundle.ApplyHotPatch(b); err == nil && n > 0 {
+			hotPatched = true
+		}
+	}
+	if !hotPatched {
+		w.baseBundle = b
+	}
+	w.mu.Unlock()
+
+	entries := b.Entries()
+	if index < 0 || index >= len(entries) {
+		index = 0
+	}
+	seq := w.reloadSeq.Add(1)
+
+	animateWindowState(ui.EaseInOutAnimation(0.18), func() {
+		if !hotPatched {
+			w.swapSeq.Add(1)
+			w.bundle.Set(b)
+		}
+		w.selected.Set(index)
+		w.darkMode.Set(dark)
+		w.loadError.Set("")
+		w.isReloading.Set(false)
+		w.justUpdated.Set(seq > 1)
+		if hotPatched {
+			w.status.Set("Hot reload · state kept")
+		} else {
+			w.status.Set(fmt.Sprintf("%d previews", len(entries)))
+		}
+	})
+	if hotPatched {
+		_ = preview.InvalidateAllGraphs()
+	}
+	return hotPatched, nil
+}
+
+func (w *liveWindow) reloadAsync() {
+	if len(w.files) == 0 {
+		return
+	}
+	w.pendingReload.Store(true)
+	if !w.reloading.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		for {
+			w.pendingReload.Store(false)
+			_ = w.reload()
+			if w.pendingReload.Load() {
+				continue
+			}
+			w.reloading.Store(false)
+			if !w.pendingReload.Load() || !w.reloading.CompareAndSwap(false, true) {
+				return
+			}
+		}
+	}()
+}
+
+func (w *liveWindow) reload() error {
+	if len(w.files) == 0 {
+		return nil
+	}
+	start := time.Now()
+	seq := w.reloadSeq.Add(1)
+	animateWindowState(ui.EaseInOutAnimation(0.18), func() {
+		w.isReloading.Set(true)
+		w.justUpdated.Set(false)
+		w.status.Set("Compiling…")
+	})
+
+	w.mu.Lock()
+	modName := ""
+	if w.baseBundle != nil {
+		modName = w.baseBundle.ModuleName
+	}
+	w.mu.Unlock()
+
+	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
+		CacheDir:   w.cacheDir,
+		ModuleName: modName,
+		Salt:       fmt.Sprintf("w%d", seq),
+	}, w.files...)
+	if err != nil {
+		animateWindowState(ui.EaseInOutAnimation(0.18), func() {
+			w.isReloading.Set(false)
+			w.justUpdated.Set(false)
+			w.loadError.Set(err.Error())
+			w.status.Set("Build failed")
+		})
+		return err
+	}
+
+	elapsed := time.Since(start)
+	w.mu.Lock()
+	hotPatched := false
+	if w.baseBundle != nil && w.baseBundle.CanHotPatch(b) {
+		if n, patchErr := w.baseBundle.ApplyHotPatch(b); patchErr == nil && n > 0 {
+			hotPatched = true
+		}
+	}
+	if !hotPatched {
+		w.baseBundle = b
+	}
+	w.mu.Unlock()
+
+	entries := b.Entries()
+	showUpdated := seq > 1
+	animateWindowState(ui.EaseInOutAnimation(0.18), func() {
+		if !hotPatched {
+			w.swapSeq.Add(1)
+			w.bundle.Set(b)
+			if sel := w.selected.Peek(); sel >= len(entries) {
+				w.selected.Set(0)
+			}
+		}
+		w.loadError.Set("")
+		w.isReloading.Set(false)
+		w.justUpdated.Set(showUpdated)
+		if hotPatched {
+			w.status.Set(fmt.Sprintf("Hot reload · %s · state kept", formatDuration(elapsed)))
+		} else {
+			w.status.Set(fmt.Sprintf("%d previews · %s", len(entries), formatDuration(elapsed)))
+		}
+	})
+	if hotPatched {
+		_ = preview.InvalidateAllGraphs()
+	}
+	return nil
+}
+
+func (w *liveWindow) exportPNG() {
+	b := w.bundle.Peek()
+	if b == nil {
+		return
+	}
+	entries := b.Entries()
+	sel := w.selected.Peek()
+	if sel < 0 || sel >= len(entries) {
+		return
+	}
+	outPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-%d.png", time.Now().Unix()))
+	scheme := ui.ColorSchemeLight
+	if w.darkMode.Peek() {
+		scheme = ui.ColorSchemeDark
+	}
+	if err := ui.RenderPNG(outPath, entries[sel].View().ColorScheme(scheme), 640, 480, 2); err != nil {
+		w.status.Set(fmt.Sprintf("Export failed: %v", err))
+		return
+	}
+	w.status.Set("Saved " + filepath.Base(outPath))
+}
+
+func (w *liveWindow) view() ui.View {
+	b := w.bundle.Get()
+	sel := w.selected.Get()
+	dark := w.darkMode.Get()
+	isWatching := w.watching.Get()
+	reloading := w.isReloading.Get()
+	updated := w.justUpdated.Get()
+	statusText := w.status.Get()
+	errText := w.loadError.Get()
+
+	var entries []*preview.Entry
+	if b != nil {
+		entries = b.Entries()
+	}
+
+	sidebarRows := make([]ui.Viewable, 0, len(entries)+2)
+	sidebarRows = append(sidebarRows,
+		ui.HStack(
+			ui.ImageSystem("eye.fill").ForegroundStyle(ui.ColorBlue),
+			ui.Text("Previews").Font(ui.FontHeadline),
+			ui.Spacer(),
+		).Spacing(6).PaddingEdges(ui.EdgeBottom, 6),
+	)
+	for i, entry := range entries {
+		idx := i
+		active := idx == sel
+		row := ui.HStack(
+			ui.VStack(
+				ui.Text(entry.Name).Font(ui.FontBody).FontWeight(ui.WeightMedium).LineLimit(1),
+				ui.Text(entry.Location()).Font(ui.FontCaption2).ForegroundStyleNamed("secondary").LineLimit(1),
+			).Alignment(ui.HorizontalLeading).Spacing(2),
+			ui.Spacer(),
+		).PaddingEdges(ui.EdgeHorizontal, 10).PaddingEdges(ui.EdgeVertical, 8).FillWidth()
+		if active {
+			row = row.BackgroundColor(ui.ColorBlue.Opacity(0.22)).CornerRadius(8)
+		}
+		sidebarRows = append(sidebarRows,
+			ui.ButtonView(row, func() { w.selected.Set(idx) }).
+				ButtonStyle(ui.ButtonStylePlain),
+		)
+	}
+	if len(entries) == 0 {
+		sidebarRows = append(sidebarRows,
+			ui.Text("No #Preview loaded yet.").
+				Font(ui.FontCaption).
+				ForegroundStyleNamed("secondary"),
+		)
+	}
+	sidebarRows = append(sidebarRows, ui.Spacer())
+
+	sidebar := ui.VStack(sidebarRows...).
+		Alignment(ui.HorizontalLeading).
+		Spacing(4).
+		Padding(12).
+		FrameWidth(230)
+
+	scheme := ui.ColorSchemeLight
+	schemeIcon := "sun.max.fill"
+	if dark {
+		scheme = ui.ColorSchemeDark
+		schemeIcon = "moon.fill"
+	}
+
+	statusIcon := "checkmark.circle.fill"
+	statusIconColor := ui.ColorGreen
+	statusIconOpacity := 0.0
+	if reloading {
+		statusIcon = "arrow.triangle.2.circlepath"
+		statusIconColor = ui.ColorBlue
+		statusIconOpacity = 1.0
+	} else if updated && errText == "" {
+		statusIconOpacity = 1.0
+	}
+	statusView := ui.HStack(
+		ui.ImageSystem(statusIcon).
+			Font(ui.FontCaption).
+			ForegroundStyle(statusIconColor).
+			Opacity(statusIconOpacity),
+		ui.Text(statusText).Font(ui.FontCaption).ForegroundStyleNamed("secondary").LineLimit(1),
+	).Spacing(5)
+
+	liveDot := ui.ColorGray.Opacity(0.55)
+	liveLabel := "Paused"
+	liveBg := ui.ColorGray.Opacity(0.14)
+	if isWatching {
+		liveDot = ui.ColorGreen
+		liveLabel = "Live"
+		liveBg = ui.ColorGreen.Opacity(0.14)
+	}
+	liveToggle := ui.ButtonView(
+		ui.HStack(
+			ui.Circle().ForegroundStyle(liveDot).FrameSize(7, 7),
+			ui.Text(liveLabel).Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+		).Spacing(5).
+			PaddingEdges(ui.EdgeHorizontal, 8).
+			PaddingEdges(ui.EdgeVertical, 3).
+			BackgroundRoundedRect(liveBg, 10),
+		func() {
+			animateWindowState(ui.EaseInOutAnimation(0.15), func() {
+				ui.ToggleState(w.watching)
+			})
+		},
+	).ButtonStyle(ui.ButtonStylePlain).Help("Pause / resume live auto-reload")
+
+	title := "swiftpreview"
+	if sel >= 0 && sel < len(entries) {
+		title = entries[sel].Name
+	}
+
+	toolbar := ui.HStack(
+		ui.Text(title).Font(ui.FontHeadline),
+		ui.Spacer(),
+		statusView,
+		liveToggle,
+		ui.ButtonView(ui.ImageSystem(schemeIcon), func() { ui.ToggleState(w.darkMode) }).
+			ButtonStyle(ui.ButtonStyleBorderless).
+			Help("Toggle Light / Dark appearance"),
+		ui.ButtonView(ui.ImageSystem("arrow.clockwise"), w.reloadAsync).
+			ButtonStyle(ui.ButtonStyleBorderless).
+			Help("Recompile & reload Swift files"),
+		ui.ButtonView(ui.ImageSystem("camera"), w.exportPNG).
+			ButtonStyle(ui.ButtonStyleBorderless).
+			Help("Export PNG snapshot"),
+	).Spacing(10).PaddingEdges(ui.EdgeHorizontal, 16).PaddingEdges(ui.EdgeVertical, 10)
+
+	var stage ui.View
+	switch {
+	case errText != "":
+		stage = ui.ScrollView(
+			ui.Text(errText).
+				Font(ui.FontSystemDesign(12, ui.WeightRegular, ui.FontDesignMonospaced)).
+				ForegroundStyle(ui.ColorRed).
+				Padding(16),
+		).FillSize()
+	case sel >= 0 && sel < len(entries):
+		stage = ui.VStack(
+			ui.Spacer(),
+			ui.HStack(
+				ui.Spacer(),
+				entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel)),
+				ui.Spacer(),
+			),
+			ui.Spacer(),
+		).FillSize()
+	default:
+		stage = ui.VStack(
+			ui.Spacer(),
+			ui.Text("Pass .swift files or call show_preview over MCP.").
+				ForegroundStyleNamed("secondary"),
+			ui.Spacer(),
+		).FillSize()
+	}
+
+	stageOpacity := 1.0
+	stageScale := 1.0
+	pillOpacity := 0.0
+	if reloading {
+		stageOpacity = 0.82
+		stageScale = 0.992
+		pillOpacity = 1.0
+	}
+	pillBg := ui.ColorBlack.Opacity(0.72)
+	pillFg := ui.ColorWhite
+	if !dark {
+		pillBg = ui.ColorWhite.Opacity(0.92)
+		pillFg = ui.ColorBlack
+	}
+	pill := ui.HStack(
+		ui.ProgressView().ControlSize(ui.ControlSizeSmall),
+		ui.Text("Compiling…").
+			Font(ui.FontCaption).
+			FontWeight(ui.WeightMedium).
+			ForegroundStyle(pillFg),
+	).Spacing(6).
+		PaddingEdges(ui.EdgeHorizontal, 12).
+		PaddingEdges(ui.EdgeVertical, 6).
+		BackgroundRoundedRect(pillBg, 14).
+		Shadow(ui.ColorBlack.Opacity(0.18), 8, 0, 2).
+		Padding(12).
+		Opacity(pillOpacity)
+
+	stage = stage.
+		Opacity(stageOpacity).
+		ScaleEffect(stageScale).
+		OverlayAligned(pill, ui.AlignTopTrailing)
+
+	detail := ui.VStack(
+		toolbar,
+		ui.Divider(),
+		stage,
+	).Spacing(0).FillSize()
+
+	// HStack split keeps the preview in the same SwiftUI AttributeGraph across
+	// Go state updates so @State stays intact during TX hot-patching.
+	return ui.HStack(
+		sidebar,
+		ui.Divider(),
+		detail,
+	).Spacing(0).FillSize().ColorScheme(scheme)
+}
+
+func formatDuration(d time.Duration) string {
+	if d < time.Second {
+		return fmt.Sprintf("%dms", d.Milliseconds())
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
+
+type fileStamp struct {
+	modTime time.Time
+	size    int64
+	exists  bool
+}
+
+func statStamp(path string) (fileStamp, bool) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return fileStamp{}, false
+	}
+	return fileStamp{modTime: st.ModTime(), size: st.Size(), exists: true}, true
+}
+
+func watchPreviewFiles(paths []string, shouldReload func() bool, onChange func()) {
+	stamps := make(map[string]fileStamp, len(paths))
+	for _, p := range paths {
+		if st, ok := statStamp(p); ok {
+			stamps[p] = st
+		}
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for range ticker.C {
+		changed := false
+		for _, p := range paths {
+			cur, ok := statStamp(p)
+			if !ok {
+				continue
+			}
+			prev := stamps[p]
+			if !prev.exists || !cur.modTime.Equal(prev.modTime) || cur.size != prev.size {
+				stamps[p] = cur
+				changed = true
+			}
+		}
+		if changed && (shouldReload == nil || shouldReload()) {
+			onChange()
+		}
+	}
+}

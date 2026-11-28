@@ -5,8 +5,9 @@
 //
 // Usage:
 //
-//	swiftpreview mcp
-//	swiftpreview render [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
+//	swiftpreview mcp [-window] [-cache-dir dir] [file.swift ...]
+//	swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
+//	swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
 //	swiftpreview list [-json] <file.swift ...>
 //	swiftpreview skills [name]
 package main
@@ -45,6 +46,10 @@ func main() {
 	switch cmd {
 	case "mcp", "-mcp", "--mcp":
 		runMCP(args)
+	case "show", "window":
+		if err := runShow(args); err != nil {
+			log.Fatal(err)
+		}
 	case "render":
 		if err := runRender(args); err != nil {
 			log.Fatal(err)
@@ -68,8 +73,9 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  swiftpreview mcp [-cache-dir dir]
-  swiftpreview render [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
+  swiftpreview mcp [-window] [-cache-dir dir] [file.swift ...]
+  swiftpreview show [-watch=true] [-scheme dark] [-index 0] <file.swift ...>
+  swiftpreview render [-window] [-out dir] [-width 640] [-height 480] [-scale 2] [-scheme dark] [-json] <file.swift ...>
   swiftpreview list [-json] <file.swift ...>
   swiftpreview skills [name]
 `)
@@ -78,7 +84,14 @@ func usage() {
 func runMCP(args []string) {
 	fs := flag.NewFlagSet("mcp", flag.ExitOnError)
 	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
+	showWindow := fs.Bool("window", false, "open a live interactive macOS preview window synced with MCP calls")
+	schemeName := fs.String("scheme", "dark", "initial window color scheme: dark or light")
 	_ = fs.Parse(args)
+
+	if *showWindow {
+		runMCPWithWindow(*cacheDir, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", fs.Args())
+		return
+	}
 
 	ui.Main(func() {
 		disp := mcpserver.NewMainDispatcher()
@@ -91,17 +104,110 @@ func runMCP(args []string) {
 		defer cancel()
 
 		var runErr error
+		done := make(chan struct{})
 		go func() {
+			defer close(done)
 			runErr = srv.Run(ctx, &mcp.StdioTransport{})
 			disp.Stop()
 		}()
 
 		disp.Run(ctx)
+		<-done
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			log.Printf("swiftpreview mcp: %v", runErr)
 			os.Exit(1)
 		}
 	})
+}
+
+func runMCPWithWindow(cacheDir string, dark bool, initialFiles []string) {
+	ui.Main(func() {
+		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
+		if len(initialFiles) > 0 {
+			_ = win.reload()
+			go watchPreviewFiles(initialFiles, win.watching.Peek, win.reloadAsync)
+		}
+
+		srv := mcpserver.NewServer(mcpserver.Options{
+			CacheDir: cacheDir,
+			RenderOnMain: func(fn func()) {
+				if err := ui.WithAnimation(ui.AnimationDefault, fn); err != nil {
+					fn()
+				}
+			},
+			OnShowPreview:  win.ShowBundle,
+			AutoShowWindow: true,
+		})
+
+		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+
+		go func() {
+			if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+				log.Printf("swiftpreview mcp: %v", err)
+			}
+			cancel()
+		}()
+
+		if err := ui.Run(ui.App{
+			StandardMenus: true,
+			Windows: []ui.WindowConfig{{
+				ID:     "swiftpreview",
+				Title:  "swiftpreview",
+				Width:  960,
+				Height: 640,
+				Render: func() ui.Viewable { return win.view() },
+			}},
+		}); err != nil {
+			log.Fatal(err)
+		}
+	})
+}
+
+func runShow(args []string) error {
+	fs := flag.NewFlagSet("show", flag.ExitOnError)
+	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
+	schemeName := fs.String("scheme", "dark", "initial color scheme: dark or light")
+	index := fs.Int("index", 0, "0-based index of #Preview to select")
+	watch := fs.Bool("watch", true, "watch .swift files and auto-reload on save")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	files := fs.Args()
+	if len(files) == 0 {
+		return fmt.Errorf("show: at least one .swift file is required")
+	}
+	dark := true
+	switch strings.ToLower(strings.TrimSpace(*schemeName)) {
+	case "dark":
+		dark = true
+	case "light":
+		dark = false
+	default:
+		return fmt.Errorf("show: invalid -scheme %q (must be dark or light)", *schemeName)
+	}
+
+	var retErr error
+	ui.Main(func() {
+		win := newLiveWindow(files, *cacheDir, dark, *watch)
+		_ = win.reload()
+		if *index > 0 {
+			win.selected.Set(*index)
+		}
+		go watchPreviewFiles(files, win.watching.Peek, win.reloadAsync)
+
+		retErr = ui.Run(ui.App{
+			StandardMenus: true,
+			Windows: []ui.WindowConfig{{
+				ID:     "swiftpreview",
+				Title:  "swiftpreview",
+				Width:  960,
+				Height: 640,
+				Render: func() ui.Viewable { return win.view() },
+			}},
+		})
+	})
+	return retErr
 }
 
 func runList(args []string) error {
@@ -153,6 +259,7 @@ func runList(args []string) error {
 
 func runRender(args []string) error {
 	fs := flag.NewFlagSet("render", flag.ExitOnError)
+	showWindow := fs.Bool("window", false, "open an interactive live preview window instead of rendering PNGs")
 	outDir := fs.String("out", "", "output directory for rendered PNGs (defaults to a temporary directory)")
 	width := fs.Float64("width", 640, "render width in points")
 	height := fs.Float64("height", 480, "render height in points")
@@ -165,6 +272,12 @@ func runRender(args []string) error {
 	files := fs.Args()
 	if len(files) == 0 {
 		return fmt.Errorf("render: at least one .swift file is required")
+	}
+	if *showWindow {
+		return runShow(append([]string{"-scheme", *schemeName}, files...))
+	}
+	if *width <= 0 || *height <= 0 || *scale <= 0 {
+		return fmt.Errorf("render: -width, -height, and -scale must be positive")
 	}
 
 	var scheme ui.ColorScheme

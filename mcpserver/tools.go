@@ -145,6 +145,7 @@ type RenderPreviewInput struct {
 	Scale       float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
 	ColorScheme string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
 	OutPath     string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
+	ShowWindow  bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
 }
 
 // RenderPreviewOutput is the structured output of render_preview and edit_and_render.
@@ -160,6 +161,27 @@ type RenderPreviewOutput struct {
 	CompileMS   int64   `json:"compile_ms"`
 	RenderMS    int64   `json:"render_ms"`
 	Cached      bool    `json:"cached,omitempty"`
+	WindowShown bool    `json:"window_shown,omitempty"`
+	HotPatched  bool    `json:"hot_patched,omitempty"`
+}
+
+// ShowPreviewInput is the input schema for show_preview.
+type ShowPreviewInput struct {
+	Files       []string `json:"files" jsonschema:"Paths to one or more .swift source files"`
+	Name        string   `json:"name,omitempty" jsonschema:"Optional #Preview display name to show"`
+	Index       int      `json:"index,omitempty" jsonschema:"0-based index of #Preview to show (default 0)"`
+	ColorScheme string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
+}
+
+// ShowPreviewOutput is the structured output of show_preview.
+type ShowPreviewOutput struct {
+	Index       int    `json:"index"`
+	Name        string `json:"name"`
+	Location    string `json:"location"`
+	ColorScheme string `json:"color_scheme"`
+	CompileMS   int64  `json:"compile_ms"`
+	Cached      bool   `json:"cached,omitempty"`
+	HotPatched  bool   `json:"hot_patched,omitempty"`
 }
 
 // RenderAllPreviewsInput is the input schema for render_all_previews.
@@ -207,6 +229,7 @@ type EditAndRenderInput struct {
 	Scale       float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
 	ColorScheme string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
 	OutPath     string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
+	ShowWindow  bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
 }
 
 func (st *state) registerPreviewTools(s *mcp.Server) {
@@ -261,6 +284,45 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args EditAndRenderInput) (*mcp.CallToolResult, RenderPreviewOutput, error) {
 		return st.handleEditAndRender(args)
 	})
+
+	mcp.AddTool(s, &mcp.Tool{
+		Name:        "show_preview",
+		Title:       "Show Live Preview Window",
+		Description: "Compile and display (or hot-patch in place preserving @State) a #Preview in the live interactive macOS window (requires swiftpreview mcp -window).",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, args ShowPreviewInput) (*mcp.CallToolResult, ShowPreviewOutput, error) {
+		return st.handleShowPreview(args)
+	})
+}
+
+func (st *state) handleShowPreview(args ShowPreviewInput) (*mcp.CallToolResult, ShowPreviewOutput, error) {
+	if st.opts.OnShowPreview == nil {
+		return nil, ShowPreviewOutput{}, fmt.Errorf("live preview window is not enabled; start the server with 'swiftpreview mcp -window'")
+	}
+	b, compileMS, cached, err := st.loadBundle(args.Files)
+	if err != nil {
+		return nil, ShowPreviewOutput{}, err
+	}
+	idx, entry, err := selectEntry(b.Entries(), args.Name, args.Index)
+	if err != nil {
+		return nil, ShowPreviewOutput{}, err
+	}
+	_, _, _, schemeName, scheme, err := normalizeRenderParams(defaultWidth, defaultHeight, defaultScale, args.ColorScheme)
+	if err != nil {
+		return nil, ShowPreviewOutput{}, err
+	}
+	hotPatched, err := st.opts.OnShowPreview(b, idx, scheme == ui.ColorSchemeDark)
+	if err != nil {
+		return nil, ShowPreviewOutput{}, err
+	}
+	return nil, ShowPreviewOutput{
+		Index:       idx,
+		Name:        entry.Name,
+		Location:    entry.Location(),
+		ColorScheme: schemeName,
+		CompileMS:   compileMS,
+		Cached:      cached,
+		HotPatched:  hotPatched,
+	}, nil
 }
 
 func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResult, RenderPreviewOutput, error) {
@@ -301,6 +363,16 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 		return nil, RenderPreviewOutput{}, fmt.Errorf("read rendered png: %w", err)
 	}
 
+	var windowShown, hotPatched bool
+	if (args.ShowWindow || st.opts.AutoShowWindow) && st.opts.OnShowPreview != nil {
+		hp, showErr := st.opts.OnShowPreview(b, idx, scheme == ui.ColorSchemeDark)
+		if showErr != nil {
+			return nil, RenderPreviewOutput{}, showErr
+		}
+		windowShown = true
+		hotPatched = hp
+	}
+
 	out := RenderPreviewOutput{
 		Index:       idx,
 		Name:        entry.Name,
@@ -313,6 +385,8 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 		CompileMS:   compileMS,
 		RenderMS:    renderMS,
 		Cached:      cached,
+		WindowShown: windowShown,
+		HotPatched:  hotPatched,
 	}
 	metaJSON, err := json.Marshal(out)
 	if err != nil {
@@ -450,6 +524,7 @@ func (st *state) handleEditAndRender(args EditAndRenderInput) (*mcp.CallToolResu
 		Scale:       args.Scale,
 		ColorScheme: args.ColorScheme,
 		OutPath:     args.OutPath,
+		ShowWindow:  args.ShowWindow,
 	})
 }
 

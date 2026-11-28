@@ -19,13 +19,14 @@ import (
 	"github.com/tmc/swiftui/preview"
 )
 
-const serverInstructions = `swiftpreview compiles and renders unmodified SwiftUI #Preview files directly on macOS without Xcode.
+const serverInstructions = `swiftpreview compiles, renders, and live-hosts unmodified SwiftUI #Preview files directly on macOS without Xcode.
 
 Recommended workflow:
 1. Read the baked-in skills first (via MCP prompts, swiftpreview://skills/<name> resources, or list_skills / get_skill tools) for preview rules, Swift conventions, and Swift Charts design guidance.
-2. Use edit_and_render to apply an edit, compile, and receive an inline PNG preview in a single round-trip. On compile failure, full swiftc diagnostics are returned immediately so you can fix and retry.
-3. Use render_all_previews to snapshot every #Preview block in a file set at once.
-4. Use list_previews and render_preview to inspect and render individual #Preview blocks.`
+2. Use edit_and_render to apply an edit, compile, and receive an inline PNG preview in a single round-trip (pass show_window: true when running with -window to also hot-reload the live interactive window with @State preserved). On compile failure, full swiftc diagnostics are returned immediately so you can fix and retry.
+3. Use show_preview to display or switch previews in the live interactive macOS window without saving a PNG.
+4. Use render_all_previews to snapshot every #Preview block in a file set at once.
+5. Use list_previews and render_preview to inspect and render individual #Preview blocks.`
 
 // Options configures an MCP server created by [NewServer].
 type Options struct {
@@ -39,6 +40,13 @@ type Options struct {
 	// When the MCP server runs in a goroutine, set this to a [MainDispatcher.Dispatch]
 	// serviced inside swiftui.Main so swiftui.RenderPNG always runs on the main thread.
 	RenderOnMain func(func())
+	// OnShowPreview displays bundle's preview at index in a live macOS window.
+	// When non-nil, show_preview and render_preview/edit_and_render with
+	// show_window=true update the live window (hot-patching in place when safe).
+	OnShowPreview func(bundle *preview.Bundle, index int, dark bool) (hotPatched bool, err error)
+	// AutoShowWindow causes render_preview and edit_and_render to update the
+	// live window automatically whenever OnShowPreview is configured.
+	AutoShowWindow bool
 }
 
 // MainDispatcher serializes callbacks onto a dedicated main-thread loop
@@ -243,14 +251,19 @@ func (st *state) loadBundle(files []string) (bundle *preview.Bundle, compileMS i
 	}
 
 	var seq int64 = 1
+	var modName string
 	if entry != nil {
 		seq = entry.reloadSeq + 1
+		if entry.bundle != nil {
+			modName = entry.bundle.ModuleName
+		}
 	}
 
 	start := time.Now()
 	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
-		CacheDir: st.opts.CacheDir,
-		Salt:     fmt.Sprintf("mcp%d", seq),
+		CacheDir:   st.opts.CacheDir,
+		ModuleName: modName,
+		Salt:       fmt.Sprintf("mcp%d", seq),
 	}, absPaths...)
 	elapsedMS := time.Since(start).Milliseconds()
 	if err != nil {

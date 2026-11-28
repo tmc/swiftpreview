@@ -11,14 +11,20 @@ CGO_ENABLED=0 go build -o swiftpreview .
 ## CLI Usage
 
 ```sh
-# Run the MCP server over stdio
+# Run the MCP server over stdio (headless PNG mode)
 swiftpreview mcp
+
+# Run the MCP server with a live interactive macOS preview window synced to MCP edits
+swiftpreview mcp -window examples/charts/WeatherAndStocksCharts.swift
+
+# Open the live interactive macOS preview window directly (auto-reloads on save, preserves @State)
+swiftpreview show examples/charts/WeatherAndStocksCharts.swift
 
 # Discover all #Preview blocks in one or more Swift files
 swiftpreview list examples/charts/*.swift
 swiftpreview list -json examples/charts/*.swift
 
-# Render all #Preview blocks to PNGs
+# Render all #Preview blocks to PNGs (or pass -window to open the interactive window)
 swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark examples/charts/*.swift
 
 # List or print baked-in skills
@@ -46,9 +52,10 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 | Tool | Description |
 | --- | --- |
 | `list_previews` | Compile `.swift` files and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
-| `render_preview` | Compile and render one `#Preview` to PNG, returning JSON metadata and inline `image/png` content. |
+| `render_preview` | Compile and render one `#Preview` to PNG, returning JSON metadata and inline `image/png` content (optional `show_window: true`). |
 | `render_all_previews` | Compile once and render every `#Preview` in the file set to PNGs in `out_dir`. |
-| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`), compile (returning full `swiftc` diagnostics on failure), and return the rendered PNG in a single round-trip. |
+| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`), compile (returning full `swiftc` diagnostics on failure), and return the rendered PNG in a single round-trip (optional `show_window: true`). |
+| `show_preview` | Compile and display (or hot-patch in place preserving `@State`) a `#Preview` in the live macOS window (`swiftpreview mcp -window`). |
 | `list_skills` | List all embedded SwiftUI/Swift/Charts skill guides. |
 | `get_skill` | Read the full markdown content of an embedded skill by name. |
 

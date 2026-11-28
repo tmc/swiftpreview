@@ -15,6 +15,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tmc/swiftpreview/skills"
+	"github.com/tmc/swiftui/preview"
 )
 
 var testDispatcher *MainDispatcher
@@ -381,6 +382,87 @@ func TestPreviewToolsEndToEnd(t *testing.T) {
 	errText := extractText(badSyntaxRes)
 	if !strings.Contains(errText, "undefinedIdentifier") {
 		t.Errorf("expected swiftc diagnostic mentioning undefinedIdentifier, got:\n%s", errText)
+	}
+}
+
+func TestShowPreviewTool(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	swiftPath := filepath.Join(dir, "ShowSample.swift")
+	if err := os.WriteFile(swiftPath, []byte(testPreviewSwift), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var gotIndex int
+	var gotDark bool
+	srv := NewServer(Options{
+		CacheDir:     t.TempDir(),
+		RenderOnMain: testDispatcher.Dispatch,
+		OnShowPreview: func(b *preview.Bundle, index int, dark bool) (bool, error) {
+			calls++
+			gotIndex = index
+			gotDark = dark
+			return calls > 1, nil
+		},
+	})
+	client := mcp.NewClient(&mcp.Implementation{Name: "show-test", Version: "0.0.1"}, nil)
+	st, ct := mcp.NewInMemoryTransports()
+	srvSess, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "show_preview",
+		Arguments: map[string]any{
+			"files":        []string{swiftPath},
+			"name":         "Secondary Card",
+			"color_scheme": "light",
+		},
+	})
+	if err != nil {
+		t.Fatalf("show_preview: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("show_preview returned error: %s", extractText(res))
+	}
+	var showOut ShowPreviewOutput
+	unmarshalTextContent(t, res, &showOut)
+	if showOut.Index != 1 || showOut.Name != "Secondary Card" || showOut.ColorScheme != "light" {
+		t.Errorf("unexpected show_preview output: %+v", showOut)
+	}
+	if calls != 1 || gotIndex != 1 || gotDark {
+		t.Errorf("OnShowPreview got calls=%d index=%d dark=%v, want 1, 1, false", calls, gotIndex, gotDark)
+	}
+
+	renderRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files":       []string{swiftPath},
+			"index":       0,
+			"show_window": true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(show_window): %v", err)
+	}
+	if renderRes.IsError {
+		t.Fatalf("render_preview(show_window) error: %s", extractText(renderRes))
+	}
+	var renderOut RenderPreviewOutput
+	unmarshalTextContent(t, renderRes, &renderOut)
+	if !renderOut.WindowShown || !renderOut.HotPatched {
+		t.Errorf("expected WindowShown=true HotPatched=true, got %+v", renderOut)
+	}
+	if calls != 2 || gotIndex != 0 || !gotDark {
+		t.Errorf("OnShowPreview got calls=%d index=%d dark=%v, want 2, 0, true", calls, gotIndex, gotDark)
 	}
 }
 
