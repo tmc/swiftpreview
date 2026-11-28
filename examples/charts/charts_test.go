@@ -53,6 +53,18 @@ var chartFileSpecs = []chartFileSpec{
 			"Timeframe Switcher",
 		},
 	},
+	{
+		file: "LimitsCharts.swift",
+		want: []string{
+			"Function Plot Singularities",
+			"100k Vectorized Points",
+			"Log-Scale Latency Heatmap",
+			"Scrollable Decade",
+			"Long-Tail Donut",
+			"Annotation Overflow",
+			"Surface Plot 3D",
+		},
+	},
 }
 
 type renderedPreview struct {
@@ -187,8 +199,12 @@ func TestChartsCompileAndRender(t *testing.T) {
 		}
 	}
 
-	if totalPreviews != 8 {
-		t.Fatalf("verified %d previews, want 8", totalPreviews)
+	var wantPreviews int
+	for _, spec := range chartFileSpecs {
+		wantPreviews += len(spec.want)
+	}
+	if totalPreviews != wantPreviews {
+		t.Fatalf("verified %d previews, want %d", totalPreviews, wantPreviews)
 	}
 }
 
