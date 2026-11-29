@@ -1,0 +1,9 @@
+# Local workspace and editor/MCP config files
+go.work
+go.work.sum
+.mcp.json
+
+# Built binaries
+/swiftpreview
+*.dylib
+*.test

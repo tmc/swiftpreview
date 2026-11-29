@@ -21,12 +21,19 @@ swiftpreview mcp -window examples/charts/WeatherAndStocksCharts.swift
 # Open the live interactive macOS preview window directly (auto-reloads on save, preserves @State)
 swiftpreview show examples/charts/WeatherAndStocksCharts.swift
 
+# Open the live multi-agent swarm gallery (Live SwiftUI / Snapshot toggle, ghost cursors, Agents & Annotations sidebar)
+swiftpreview gallery
+
 # Discover all #Preview blocks in one or more Swift files
 swiftpreview list examples/charts/*.swift
 swiftpreview list -json examples/charts/*.swift
 
-# Render all #Preview blocks to PNGs (defaults to hosting renderer with Display-P3)
+# Render all #Preview blocks to PNGs (defaults to hosting renderer with Display-P3; -inline prints inline images in iTerm2/Kitty)
 swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark examples/charts/*.swift
+swiftpreview render -inline examples/charts/WeatherAndStocksCharts.swift
+
+# Run declarative visual QA tests (// swiftpreview:assert, variants, audit, golden diffs)
+swiftpreview test -json examples/charts/
 
 # Render a single #Preview auto-fitted to its intrinsic size with cached shared deps and textual trees
 swiftpreview render -name "Primary Card" -fit -accessibility-tree -view-hierarchy -out-file /tmp/card.png -dep DesignTokens.swift -jobs 4 -json Card.swift
@@ -34,13 +41,16 @@ swiftpreview render -name "Primary Card" -fit -accessibility-tree -view-hierarch
 # Print a Claude Code PreToolUse guard hook nudging raw swiftc preview commands toward swiftpreview MCP
 swiftpreview hook > ~/.claude/hooks/swiftpreview-guard.sh && chmod +x ~/.claude/hooks/swiftpreview-guard.sh
 
-# Control a running `swiftpreview show` window over IPC
+# Control a running `swiftpreview show` or `swiftpreview gallery` window over IPC
 swiftpreview ctl select 1
 swiftpreview ctl scheme light
 swiftpreview ctl reload
 swiftpreview ctl screenshot /tmp/live.png
+swiftpreview ctl tiles
+swiftpreview ctl cursor agent-1 weather 0.5 0.5 auditing "WCAG Check"
+swiftpreview ctl annotations
 
-# List or print baked-in skills
+# List or print baked-in skills (pass -xcode-skills on `swiftpreview mcp` to also mirror Xcode 27.3 skills)
 swiftpreview skills
 swiftpreview skills preview-rules
 ```
@@ -65,15 +75,16 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 | Tool | Description |
 | --- | --- |
 | `list_previews` | Compile `.swift` files (with optional `dep_files` and `jobs`) and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
-| `render_preview` | Compile and render one `#Preview` to PNG (defaults to `renderer: "hosting"` and `color_space: "p3"`; supports `fit`, `at`, `frames`, `include_accessibility_tree`, `include_view_hierarchy`, `accessibility_mode`, `dep_files`, `jobs`, `show_window`), returning JSON metadata (including `color_space`, `visual_lint`, optional `accessibility_tree`, `view_hierarchy`, `frame_paths`) and inline `image/png` content for each rendered frame. |
+| `render_preview` | Compile and render one `#Preview` (defaults to `renderer: "hosting"` and `color_space: "p3"`; supports `fit`, `at`, `frames`, `actions`, `variants`, `reference_png`, `audit`, `assert`, `spatial_graph`, `profile_graph`, `image_policy`, `export_format` (`png`/`pdf`/`apng`), `virtual_files`, `auto_spm`, `gallery_tile`, `agent_id`, `backend` (`direct`/`xcode`), `include_accessibility_tree`, `include_view_hierarchy`, `accessibility_mode`, `include_annotations`, `dep_files`, `jobs`, `show_window`), auto-publishing to a running `swiftpreview gallery` with live ghost cursors. |
 | `render_all_previews` | Compile once and render every `#Preview` in the file set to PNGs in `out_dir` with `color_space` and `visual_lint` per preview. |
-| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`), compile (returning full `swiftc` diagnostics on failure), and return the rendered PNG(s), optional trees/frames, and `visual_lint` in a single round-trip. |
+| `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`, with optional `rollback_on_error`), compile (returning structured SwiftUI diagnostics on failure), and return the rendered output, visual QA results, and optional trees/frames in a single round-trip. |
+| `compare_preview` | Compare two PNGs or render a `#Preview` against a `reference_png` using `internal/visualoracle` (`changed_pct`, `ssim`, `delta_e`, node-mapped `hotspots`, declarative `assert`, and optional diff heatmap image). |
 | `show_preview` | Compile and display (or hot-patch in place preserving `@State`) a `#Preview` in the live macOS window (`swiftpreview mcp -window`). |
 | `run_code_snippet` | Compile and execute a standalone Swift snippet without Xcode (`code`, optional `imports`, `timeout_seconds`), returning `stdout`, `stderr`, `exit_code`, `compile_ms`, and `run_ms`. |
-| `list_skills` | List all embedded SwiftUI/Swift/Charts skill guides. |
+| `list_skills` | List all embedded SwiftUI/Swift/Charts/Visual QA/Gallery skill guides (and optional Xcode 27.3 skills with `-xcode-skills`). |
 | `get_skill` | Read the full markdown content of an embedded skill by name. |
 
-Core preview tools (`list_previews`, `render_preview`, `render_all_previews`, `edit_and_render`, `show_preview`, `run_code_snippet`) carry `_meta["anthropic/alwaysLoad"]: true`, while the 23 `ax_*` live-window tools remain deferred to keep agent context lean.
+Core preview tools (`list_previews`, `render_preview`, `render_all_previews`, `edit_and_render`, `compare_preview`, `show_preview`, `run_code_snippet`) carry `_meta["anthropic/alwaysLoad"]: true`, while the 23 `ax_*` live-window tools remain deferred to keep agent context lean. Human click/marquee selections from the gallery are exposed as the `preview://live/human-selection` MCP resource.
 
 Headless MCP compilation, `#Preview` discovery, and offscreen PNG rendering run in crash-isolated worker subprocesses so Swift runtime traps return structured tool errors without terminating the MCP server.
 
