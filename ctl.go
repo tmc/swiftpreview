@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -125,7 +126,31 @@ type ctlServer struct {
 	wg                sync.WaitGroup
 }
 
+// sweepStaleCtlSockets removes swiftpreview-ctl-<pid>.sock files in os.TempDir()
+// whose owning process no longer exists.
+func sweepStaleCtlSockets() {
+	matches, err := filepath.Glob(filepath.Join(os.TempDir(), "swiftpreview-ctl-*.sock"))
+	if err != nil {
+		return
+	}
+	for _, p := range matches {
+		base := filepath.Base(p)
+		if base == "swiftpreview-ctl-latest.sock" {
+			continue
+		}
+		pidStr := strings.TrimSuffix(strings.TrimPrefix(base, "swiftpreview-ctl-"), ".sock")
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil || pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			_ = os.Remove(p)
+		}
+	}
+}
+
 func startCtlServer(socketPath string, updateLatest bool, target ctlTarget) (*ctlServer, error) {
+	sweepStaleCtlSockets()
 	if socketPath == "" {
 		socketPath = defaultCtlSocketPath()
 	}

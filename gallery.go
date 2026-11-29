@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -20,7 +21,7 @@ import (
 	ui "github.com/tmc/swiftui"
 )
 
-const defaultCursorTTL = 6 * time.Second
+const defaultCursorTTL = 15 * time.Second
 
 // GhostCursor represents a live multiplayer agent cursor overlaid on a gallery tile.
 type GhostCursor struct {
@@ -325,12 +326,16 @@ func (g *galleryWindow) Tile(id string) (GalleryTile, bool) {
 	return cloneTile(t), true
 }
 
+func (t GalleryTile) hasPassingAssertions() bool {
+	return !t.hasError() && t.AssertionsPassed > 0
+}
+
 func (g *galleryWindow) tileCounts(tiles []GalleryTile) (total, passing, issues int) {
 	total = len(tiles)
 	for _, t := range tiles {
 		if t.hasError() {
 			issues++
-		} else {
+		} else if t.hasPassingAssertions() {
 			passing++
 		}
 	}
@@ -342,7 +347,7 @@ func (g *galleryWindow) filterTiles(tiles []GalleryTile, mode string) []GalleryT
 	case "passing":
 		out := make([]GalleryTile, 0, len(tiles))
 		for _, t := range tiles {
-			if !t.hasError() {
+			if t.hasPassingAssertions() {
 				out = append(out, t)
 			}
 		}
@@ -569,21 +574,32 @@ func (g *galleryWindow) ctlCursors() ctlResponse {
 }
 
 // buildGhostCursorsOverlay renders Figma-style multiplayer agent pointers,
-// optional action pulse rings, and floating agent badges within a width x height
-// tile image frame.
-func buildGhostCursorsOverlay(cursors []GhostCursor, width, height float64) ui.View {
-	if len(cursors) == 0 || width <= 0 || height <= 0 {
+// optional action pulse rings, and floating agent badges within a boxW x boxH
+// container, mapping normalized (0..1) cursor coordinates onto imgRect
+// ([x, y, w, h] of the aspect-fitted image inside the container).
+func buildGhostCursorsOverlay(cursors []GhostCursor, boxW, boxH float64, imgRect [4]float64) ui.View {
+	if len(cursors) == 0 || boxW <= 0 || boxH <= 0 {
 		return ui.Rectangle().
 			ForegroundStyle(ui.ColorClear).
-			FrameSize(width, height).
+			FrameSize(boxW, boxH).
 			AllowsHitTesting(false)
 	}
+	if imgRect[2] <= 0 || imgRect[3] <= 0 {
+		imgRect = [4]float64{0, 0, boxW, boxH}
+	}
 
-	markers := make([]ui.Viewable, 0, len(cursors))
+	// Place a transparent boxW x boxH spacer first inside a top-leading ZStack
+	// so every cursor Offset(px, py) is anchored strictly to (0, 0) rather than
+	// the container center.
+	markers := make([]ui.Viewable, 0, len(cursors)+1)
+	markers = append(markers, ui.Rectangle().ForegroundStyle(ui.ColorClear).FrameSize(boxW, boxH))
+
 	for _, c := range cursors {
 		accent := parseHexColor(c.ColorHex)
-		px := clampUnit(c.X) * width
-		py := clampUnit(c.Y) * height
+		nx := clampUnit(c.X)
+		ny := clampUnit(c.Y)
+		px := imgRect[0] + nx*imgRect[2]
+		py := imgRect[1] + ny*imgRect[3]
 
 		pointer := ui.ImageSystem("cursorarrow").
 			Font(ui.SystemFont(13)).
@@ -620,24 +636,84 @@ func buildGhostCursorsOverlay(cursors []GhostCursor, width, height float64) ui.V
 			BackgroundRoundedRect(accent, 6).
 			Shadow(ui.ColorBlack.Opacity(0.28), 3, 0, 1)
 
-		marker := ui.HStack(pointerView, pill).
-			Alignment(ui.VerticalTop).
-			Spacing(3).
-			Offset(px, py)
+		var marker ui.View
+		if nx > 0.60 {
+			// Flip pill to the left of the pointer near the right edge so it never clips.
+			pillW := float64(len(badgeText))*6.2 + 16
+			shiftX := math.Max(0, px-pillW-6)
+			marker = ui.HStack(pill, pointerView).
+				Alignment(ui.VerticalTop).
+				Spacing(4).
+				Offset(shiftX, py)
+		} else {
+			marker = ui.HStack(pointerView, pill).
+				Alignment(ui.VerticalTop).
+				Spacing(3).
+				Offset(px, py)
+		}
 		markers = append(markers, marker)
 	}
 
 	return ui.ZStack(markers...).
 		Alignment(ui.AlignTopLeading).
-		FrameSize(width, height).
-		Clipped().
 		AllowsHitTesting(false)
 }
 
-// scaledImageView loads pngPath via ui.ImageFromFile and scales it to fit
-// within maxW x maxH points. If the file is missing or unreadable, it renders
-// a placeholder instead of failing view materialization.
-func scaledImageView(pngPath string, maxW, maxH float64, dark bool) ui.View {
+// pngPointSize reads a PNG's IHDR dimensions and optional pHYs DPI chunk to
+// match NSImage's intrinsic point size on macOS (72 pt/in).
+func pngPointSize(pngPath string) (ptW, ptH float64, ok bool) {
+	data, err := os.ReadFile(pngPath)
+	if err != nil || len(data) < 33 {
+		return 0, 0, false
+	}
+	f, err := os.Open(pngPath)
+	if err != nil {
+		return 0, 0, false
+	}
+	cfg, cfgErr := png.DecodeConfig(f)
+	_ = f.Close()
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	scaleX, scaleY := 1.0, 1.0
+	// Scan PNG chunks for pHYs (length[4] + type[4] + data[len] + crc[4]).
+	for off := 8; off+12 <= len(data); {
+		clen := int(binary.BigEndian.Uint32(data[off : off+4]))
+		ctype := string(data[off+4 : off+8])
+		next := off + 12 + clen
+		if clen < 0 || next > len(data) {
+			break
+		}
+		if ctype == "pHYs" && clen == 9 && data[off+8+8] == 1 {
+			ppuX := float64(binary.BigEndian.Uint32(data[off+8 : off+12]))
+			ppuY := float64(binary.BigEndian.Uint32(data[off+12 : off+16]))
+			if ppuX > 0 {
+				dpiX := ppuX * 0.0254
+				if dpiX >= 72 {
+					scaleX = dpiX / 72.0
+				}
+			}
+			if ppuY > 0 {
+				dpiY := ppuY * 0.0254
+				if dpiY >= 72 {
+					scaleY = dpiY / 72.0
+				}
+			}
+			break
+		}
+		if ctype == "IDAT" || ctype == "IEND" {
+			break
+		}
+		off = next
+	}
+	return float64(cfg.Width) / scaleX, float64(cfg.Height) / scaleY, true
+}
+
+// scaledImageViewWithRect loads pngPath via ui.ImageFromFile and aspect-fits it
+// crisply within maxW x maxH points, returning both the view and the displayed
+// image rect [x, y, w, h] inside the maxW x maxH box.
+func scaledImageViewWithRect(pngPath string, maxW, maxH float64, dark bool) (ui.View, [4]float64) {
+	fullRect := [4]float64{0, 0, maxW, maxH}
 	placeholderBg := ui.ColorGray.Opacity(0.10)
 	if dark {
 		placeholderBg = ui.ColorWhite.Opacity(0.05)
@@ -646,37 +722,33 @@ func scaledImageView(pngPath string, maxW, maxH float64, dark bool) ui.View {
 		return ui.VStack(
 			ui.ImageSystem("photo").Font(ui.FontTitle2).ForegroundStyleNamed("secondary"),
 			ui.Text("No preview image").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
-		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
+		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8), fullRect
 	}
 
-	f, err := os.Open(pngPath)
-	if err != nil {
+	ptW, ptH, ok := pngPointSize(pngPath)
+	if !ok || ptW <= 0 || ptH <= 0 {
 		return ui.VStack(
 			ui.ImageSystem("exclamationmark.triangle").Font(ui.FontTitle2).ForegroundStyle(ui.ColorOrange),
 			ui.Text("Image unavailable").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
-		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
-	}
-	cfg, cfgErr := png.DecodeConfig(f)
-	_ = f.Close()
-	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return ui.VStack(
-			ui.ImageSystem("photo").Font(ui.FontTitle2).ForegroundStyleNamed("secondary"),
-			ui.Text("Invalid PNG").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
-		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
+		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8), fullRect
 	}
 
-	scale := math.Min(maxW/float64(cfg.Width), maxH/float64(cfg.Height))
-	if scale > 1.0 {
-		scale = 1.0
-	}
+	scale := math.Min(maxW/ptW, maxH/ptH)
 	if scale <= 0 {
 		scale = 1.0
 	}
-	return ui.ImageFromFile(pngPath).
+	dispW := ptW * scale
+	dispH := ptH * scale
+	imgX := (maxW - dispW) / 2
+	imgY := (maxH - dispH) / 2
+	imgRect := [4]float64{imgX, imgY, dispW, dispH}
+
+	v := ui.ImageFromFile(pngPath).
 		ScaleEffect(scale).
 		FrameSize(maxW, maxH).
 		BackgroundRoundedRect(placeholderBg, 8).
 		Clipped()
+	return v, imgRect
 }
 
 func (g *galleryWindow) view() ui.View {
@@ -828,27 +900,51 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBor
 		).Spacing(8).FillSize()
 	}
 
-	cards := make([]ui.Viewable, 0, len(tiles))
-	for _, tile := range tiles {
-		t := tile
-		cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder, cursorsByTile[t.TileID]))
-	}
+	return ui.GeometryReader(func(geo ui.GeometryProxy) ui.Viewable {
+		availW := math.Max(360, geo.Size().Width-32)
+		cols := int(availW / 380)
+		if cols < 1 {
+			cols = 1
+		}
+		if cols > 3 {
+			cols = 3
+		}
+		if len(tiles) < cols {
+			cols = len(tiles)
+		}
+		spacing := 14.0
+		cardW := (availW - float64(cols-1)*spacing) / float64(cols)
+		thumbW := math.Max(260, cardW-24)
+		thumbH := math.Max(190, math.Min(280, thumbW*0.64))
 
-	columns := []ui.GridItem{ui.AdaptiveGridItem(310, 440)}
-	return ui.ScrollView(
-		ui.LazyVGrid(columns, 14, cards...).Padding(16),
-	).Axes(ui.AxisVertical).FillSize()
+		cards := make([]ui.Viewable, 0, len(tiles))
+		for _, tile := range tiles {
+			t := tile
+			cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder, cursorsByTile[t.TileID], thumbW, thumbH))
+		}
+
+		columns := make([]ui.GridItem, cols)
+		for i := range columns {
+			columns[i] = ui.FlexibleGridItem(280, 640)
+		}
+		return ui.ScrollView(
+			ui.LazyVGrid(columns, spacing, cards...).Padding(16),
+		).Axes(ui.AxisVertical).FillSize()
+	}).FillSize()
 }
 
-func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursors []GhostCursor) ui.View {
-	statusIcon := "checkmark.circle.fill"
-	statusColor := ui.ColorGreen
+func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursors []GhostCursor, thumbW, thumbH float64) ui.View {
+	statusIcon := "circle.fill"
+	statusColor := ui.ColorGray.Opacity(0.65)
 	if t.hasError() {
 		statusIcon = "xmark.circle.fill"
 		statusColor = ui.ColorRed
 	} else if t.hasWarning() {
 		statusIcon = "exclamationmark.triangle.fill"
 		statusColor = ui.ColorOrange
+	} else if t.hasPassingAssertions() {
+		statusIcon = "checkmark.circle.fill"
+		statusColor = ui.ColorGreen
 	}
 
 	agentLabel := strings.TrimSpace(t.AgentID)
@@ -873,9 +969,9 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 		ui.ImageSystem(statusIcon).Font(ui.FontSubheadline).ForegroundStyle(statusColor),
 	).Spacing(6)
 
-	thumb := scaledImageView(t.PNGPath, 290, 185, dark)
+	thumb, imgRect := scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
 	if len(cursors) > 0 {
-		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, 290, 185), ui.AlignTopLeading)
+		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, thumbW, thumbH, imgRect), ui.AlignTopLeading)
 	}
 
 	timing := fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)
@@ -975,9 +1071,9 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, re
 		sz := geo.Size()
 		imgW := math.Max(200, sz.Width-48)
 		imgH := math.Max(180, sz.Height-96)
-		imgView := scaledImageView(t.PNGPath, imgW, imgH, dark)
+		imgView, imgRect := scaledImageViewWithRect(t.PNGPath, imgW, imgH, dark)
 		if len(cursors) > 0 {
-			imgView = imgView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH), ui.AlignTopLeading)
+			imgView = imgView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH, imgRect), ui.AlignTopLeading)
 		}
 		return ui.VStack(
 			ui.Spacer(),

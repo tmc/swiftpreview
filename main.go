@@ -204,7 +204,7 @@ func usage() {
   swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at dur] [-frames csv] [-accessibility-tree] [-view-hierarchy] [-accessibility-mode] [-lint] [-inline] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
   swiftpreview test [-json] [-junit path] [-golden-dir dir] [-update] [-dep file.swift] [-jobs N] [path ...]
   swiftpreview list [-json] [-dep file.swift] [-jobs N] <file.swift ...>
-  swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status> [arg]
+  swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status|tiles|tile-upsert|tile-remove|cursor|cursors|annotations|clear-annotations> [arg]
   swiftpreview hook
   swiftpreview skills [name]
 `)
