@@ -21,6 +21,7 @@ import (
 	"time"
 
 	ui "github.com/tmc/swiftui"
+	"github.com/tmc/swiftui/preview"
 )
 
 const defaultCursorTTL = 15 * time.Second
@@ -96,6 +97,9 @@ type GalleryTile struct {
 	Component        string    `json:"component,omitempty"`
 	File             string    `json:"file,omitempty"`
 	PNGPath          string    `json:"png_path,omitempty"`
+	DylibPath        string    `json:"dylib_path,omitempty"`
+	PreviewIndex     int       `json:"preview_index,omitempty"`
+	PreviewName      string    `json:"preview_name,omitempty"`
 	CompileMS        int64     `json:"compile_ms,omitempty"`
 	RenderMS         int64     `json:"render_ms,omitempty"`
 	LintWarnings     []string  `json:"lint_warnings,omitempty"`
@@ -141,9 +145,12 @@ type galleryWindow struct {
 	annotations *annotationStore
 	lastImgRect [4]float64
 	refreshCh   chan struct{}
+	bundles     map[string]*preview.Bundle
+	bundleErrs  map[string]error
 
 	revision     *ui.State[int64]
 	darkMode     *ui.State[bool]
+	liveMode     *ui.State[bool]
 	filter       *ui.State[string]
 	focusedTile  *ui.State[string]
 	annotateMode *ui.State[bool]
@@ -159,8 +166,11 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		cursors:      make(map[string]GhostCursor),
 		cursorTTL:    defaultCursorTTL,
 		annotations:  newAnnotationStore(persistPath),
+		bundles:      make(map[string]*preview.Bundle),
+		bundleErrs:   make(map[string]error),
 		revision:     ui.NewState[int64](0),
 		darkMode:     ui.NewState(dark),
+		liveMode:     ui.NewState(true),
 		filter:       ui.NewState("all"),
 		focusedTile:  ui.NewState(""),
 		annotateMode: ui.NewState(false),
@@ -169,6 +179,60 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		annotateNote: ui.NewState(""),
 		status:       ui.NewState(""),
 	}
+}
+
+// loadLiveEntry loads and caches the compiled preview bundle for t.DylibPath
+// and returns the matching *preview.Entry for live interactive SwiftUI mounting.
+func (g *galleryWindow) loadLiveEntry(t GalleryTile) (*preview.Entry, bool) {
+	dylib := strings.TrimSpace(t.DylibPath)
+	if dylib == "" {
+		return nil, false
+	}
+
+	g.mu.RLock()
+	bundle, ok := g.bundles[dylib]
+	_, failed := g.bundleErrs[dylib]
+	g.mu.RUnlock()
+
+	if failed {
+		return nil, false
+	}
+	if !ok {
+		b, err := preview.LoadDylib(dylib)
+		g.mu.Lock()
+		if g.bundles == nil {
+			g.bundles = make(map[string]*preview.Bundle)
+		}
+		if g.bundleErrs == nil {
+			g.bundleErrs = make(map[string]error)
+		}
+		if err != nil {
+			g.bundleErrs[dylib] = err
+			g.mu.Unlock()
+			return nil, false
+		}
+		g.bundles[dylib] = b
+		bundle = b
+		g.mu.Unlock()
+	}
+
+	entries := bundle.Entries()
+	if len(entries) == 0 {
+		return nil, false
+	}
+	wantName := strings.TrimSpace(t.PreviewName)
+	if wantName != "" {
+		for _, e := range entries {
+			if strings.EqualFold(strings.TrimSpace(e.Name), wantName) {
+				return e, true
+			}
+		}
+	}
+	idx := t.PreviewIndex
+	if idx < 0 || idx >= len(entries) {
+		idx = 0
+	}
+	return entries[idx], true
 }
 
 func (g *galleryWindow) enableAsyncRefresh() {
@@ -851,6 +915,7 @@ func scaledImageViewWithRect(pngPath string, maxW, maxH float64, dark bool) (ui.
 func (g *galleryWindow) view() ui.View {
 	_ = g.revision.Get()
 	dark := g.darkMode.Get()
+	liveOn := g.liveMode.Get()
 	filterMode := g.filter.Get()
 	focusedID := g.focusedTile.Get()
 	annotateOn := g.annotateMode.Get()
@@ -969,12 +1034,36 @@ func (g *galleryWindow) view() ui.View {
 		},
 	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle Active Agents & Annotations sidebar")
 
+	liveBg := ui.ColorGray.Opacity(0.14)
+	liveFg := ui.ColorGray
+	liveIcon := "photo"
+	liveLabel := "Snapshot"
+	if liveOn {
+		liveBg = ui.ColorGreen.Opacity(0.20)
+		liveFg = ui.ColorGreen
+		liveIcon = "bolt.fill"
+		liveLabel = "Live"
+	}
+	liveToggle := ui.ButtonView(
+		ui.HStack(
+			ui.ImageSystem(liveIcon).Font(ui.FontCaption).ForegroundStyle(liveFg),
+			ui.Text(liveLabel).Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+		).Spacing(5).
+			PaddingEdges(ui.EdgeHorizontal, 9).
+			PaddingEdges(ui.EdgeVertical, 4).
+			BackgroundRoundedRect(liveBg, 8),
+		func() {
+			ui.ToggleState(g.liveMode)
+		},
+	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle Live SwiftUI rendering vs PNG snapshots")
+
 	toolbarItems = append(toolbarItems,
 		ui.HStack(
 			filterPill("All", "all"),
 			filterPill("Passing", "passing"),
 			filterPill("Issues", "issues"),
 		).Spacing(4),
+		liveToggle,
 		annotateToggle,
 		sidebarToggle,
 		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
@@ -992,11 +1081,11 @@ func (g *galleryWindow) view() ui.View {
 	var body ui.View
 	if focusedID != "" {
 		if tile, ok := g.Tile(focusedID); ok {
-			body = g.focusedTileView(tile, dark, annotateOn, rect, cursorsByTile[tile.TileID])
+			body = g.focusedTileView(tile, dark, liveOn, annotateOn, rect, cursorsByTile[tile.TileID])
 		}
 	}
 	if focusedID == "" {
-		body = g.gridView(visibleTiles, dark, cardBg, cardBorder, cursorsByTile)
+		body = g.gridView(visibleTiles, dark, liveOn, cardBg, cardBorder, cursorsByTile)
 	}
 
 	var content ui.View = body
@@ -1016,7 +1105,7 @@ func (g *galleryWindow) view() ui.View {
 	).Spacing(0).FillSize().BackgroundColor(bg).ColorScheme(scheme)
 }
 
-func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursorsByTile map[string][]GhostCursor) ui.View {
+func (g *galleryWindow) gridView(tiles []GalleryTile, dark, liveOn bool, cardBg, cardBorder ui.Color, cursorsByTile map[string][]GhostCursor) ui.View {
 	if len(tiles) == 0 {
 		return ui.VStack(
 			ui.Spacer(),
@@ -1049,7 +1138,7 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBor
 		cards := make([]ui.Viewable, 0, len(tiles))
 		for _, tile := range tiles {
 			t := tile
-			cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder, cursorsByTile[t.TileID], thumbW, thumbH))
+			cards = append(cards, g.tileCardView(t, dark, liveOn, cardBg, cardBorder, cursorsByTile[t.TileID], thumbW, thumbH))
 		}
 
 		columns := make([]ui.GridItem, cols)
@@ -1062,7 +1151,7 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBor
 	}).FillSize()
 }
 
-func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursors []GhostCursor, thumbW, thumbH float64) ui.View {
+func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, cardBorder ui.Color, cursors []GhostCursor, thumbW, thumbH float64) ui.View {
 	statusIcon := "circle.fill"
 	statusColor := ui.ColorGray.Opacity(0.65)
 	if t.hasError() {
@@ -1081,7 +1170,13 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 		agentLabel = t.TileID
 	}
 
-	header := ui.HStack(
+	var liveEntry *preview.Entry
+	isLive := false
+	if liveOn {
+		liveEntry, isLive = g.loadLiveEntry(t)
+	}
+
+	headerItems := []ui.Viewable{
 		ui.Text(agentLabel).
 			Font(ui.FontCaption2).
 			FontWeight(ui.WeightSemibold).
@@ -1095,10 +1190,38 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 			FontWeight(ui.WeightSemibold).
 			LineLimit(1),
 		ui.Spacer(),
+	}
+	if isLive {
+		headerItems = append(headerItems,
+			ui.Text("LIVE").
+				Font(ui.FontCaption2).
+				FontWeight(ui.WeightBold).
+				ForegroundStyle(ui.ColorGreen).
+				PaddingEdges(ui.EdgeHorizontal, 6).
+				PaddingEdges(ui.EdgeVertical, 1).
+				BackgroundRoundedRect(ui.ColorGreen.Opacity(0.16), 5),
+		)
+	}
+	headerItems = append(headerItems,
 		ui.ImageSystem(statusIcon).Font(ui.FontSubheadline).ForegroundStyle(statusColor),
-	).Spacing(6)
+	)
+	header := ui.HStack(headerItems...).Spacing(6)
 
-	thumb, imgRect := scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
+	var thumb ui.View
+	var imgRect [4]float64
+	if isLive {
+		placeholderBg := ui.ColorGray.Opacity(0.10)
+		if dark {
+			placeholderBg = ui.ColorWhite.Opacity(0.05)
+		}
+		imgRect = [4]float64{0, 0, thumbW, thumbH}
+		thumb = liveEntry.View().
+			FrameSize(thumbW, thumbH).
+			BackgroundRoundedRect(placeholderBg, 8).
+			Clipped()
+	} else {
+		thumb, imgRect = scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
+	}
 	if len(cursors) > 0 {
 		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, thumbW, thumbH, imgRect), ui.AlignTopLeading)
 	}
@@ -1162,18 +1285,25 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 
 	return ui.ButtonView(card, func() {
 		g.focusedTile.Set(t.TileID)
-		g.annotateMode.Set(true)
+		if !isLive {
+			g.annotateMode.Set(true)
+		}
 		g.selRect.Set([4]float64{})
 	}).ButtonStyle(ui.ButtonStylePlain)
 }
 
-func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, rect [4]float64, cursors []GhostCursor) ui.View {
+func (g *galleryWindow) focusedTileView(t GalleryTile, dark, liveOn, annotateOn bool, rect [4]float64, cursors []GhostCursor) ui.View {
 	agentLabel := strings.TrimSpace(t.AgentID)
 	if agentLabel == "" {
 		agentLabel = t.TileID
 	}
+	var liveEntry *preview.Entry
+	isLive := false
+	if liveOn {
+		liveEntry, isLive = g.loadLiveEntry(t)
+	}
 
-	subHeader := ui.HStack(
+	subHeaderItems := []ui.Viewable{
 		ui.ButtonView(
 			ui.HStack(
 				ui.ImageSystem("chevron.left").Font(ui.FontCaption),
@@ -1193,30 +1323,57 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, re
 			BackgroundRoundedRect(ui.ColorBlue.Opacity(0.14), 6),
 		ui.Text(t.displayTitle()).Font(ui.FontHeadline).LineLimit(1),
 		ui.Text(t.File).Font(ui.FontCaption).ForegroundStyleNamed("secondary").LineLimit(1),
-		ui.Spacer(),
-		ui.Text(fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)).
-			Font(ui.FontCaption).
-			ForegroundStyleNamed("secondary"),
-	).Spacing(10).PaddingEdges(ui.EdgeHorizontal, 16).PaddingEdges(ui.EdgeVertical, 8)
+	}
+	if isLive {
+		subHeaderItems = append(subHeaderItems,
+			ui.Text("LIVE SWIFTUI").
+				Font(ui.FontCaption2).
+				FontWeight(ui.WeightBold).
+				ForegroundStyle(ui.ColorGreen).
+				PaddingEdges(ui.EdgeHorizontal, 7).
+				PaddingEdges(ui.EdgeVertical, 2).
+				BackgroundRoundedRect(ui.ColorGreen.Opacity(0.16), 5),
+		)
+	}
+	subHeaderItems = append(subHeaderItems, ui.Spacer())
+	if t.CompileMS > 0 || t.RenderMS > 0 {
+		subHeaderItems = append(subHeaderItems,
+			ui.Text(fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)).
+				Font(ui.FontCaption).
+				ForegroundStyleNamed("secondary"),
+		)
+	}
+	subHeader := ui.HStack(subHeaderItems...).Spacing(10).PaddingEdges(ui.EdgeHorizontal, 16).PaddingEdges(ui.EdgeVertical, 8)
 
 	stage := ui.GeometryReader(func(geo ui.GeometryProxy) ui.Viewable {
 		sz := geo.Size()
 		imgW := math.Max(200, sz.Width-48)
 		imgH := math.Max(180, sz.Height-96)
-		imgView, imgRect := scaledImageViewWithRect(t.PNGPath, imgW, imgH, dark)
+		var contentView ui.View
+		var imgRect [4]float64
+		if isLive {
+			imgRect = [4]float64{0, 0, imgW, imgH}
+			contentView = ui.VStack(
+				ui.Spacer(),
+				liveEntry.View(),
+				ui.Spacer(),
+			).FrameSize(imgW, imgH)
+		} else {
+			contentView, imgRect = scaledImageViewWithRect(t.PNGPath, imgW, imgH, dark)
+		}
 		g.mu.Lock()
 		g.lastImgRect = imgRect
 		g.mu.Unlock()
 		if len(cursors) > 0 {
-			imgView = imgView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH, imgRect), ui.AlignTopLeading)
+			contentView = contentView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH, imgRect), ui.AlignTopLeading)
 		}
 		overlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
 			g.selRect.Set(r)
 		})
-		imgView = imgView.OverlayAligned(overlay, ui.AlignTopLeading)
+		contentView = contentView.OverlayAligned(overlay, ui.AlignTopLeading)
 		return ui.VStack(
 			ui.Spacer(),
-			imgView,
+			contentView,
 			ui.Spacer(),
 		).FillSize()
 	}).FillSize()

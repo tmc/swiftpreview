@@ -17,6 +17,9 @@ type galleryTilePayload struct {
 	Component        string    `json:"component,omitempty"`
 	File             string    `json:"file,omitempty"`
 	PNGPath          string    `json:"png_path,omitempty"`
+	DylibPath        string    `json:"dylib_path,omitempty"`
+	PreviewIndex     int       `json:"preview_index,omitempty"`
+	PreviewName      string    `json:"preview_name,omitempty"`
 	CompileMS        int64     `json:"compile_ms,omitempty"`
 	RenderMS         int64     `json:"render_ms,omitempty"`
 	LintWarnings     []string  `json:"lint_warnings,omitempty"`

@@ -639,6 +639,9 @@ func (st *state) renderPreviewCore(ctx context.Context, args RenderPreviewInput)
 			Component:        info.Name,
 			File:             fileForTile,
 			PNGPath:          pngPath,
+			DylibPath:        cb.dylibPath,
+			PreviewIndex:     idx,
+			PreviewName:      info.Name,
 			CompileMS:        compileMS,
 			RenderMS:         outcome.renderMS,
 			LintWarnings:     lintWarnings,
@@ -820,12 +823,15 @@ func (st *state) renderVariantsMatrix(
 	}
 	if len(args.Files) > 0 {
 		out.GalleryPublished = st.publishGalleryTile(args.GalleryTile, galleryTilePayload{
-			TileID:    args.GalleryTile,
-			Component: info.Name,
-			File:      args.Files[0],
-			PNGPath:   sheetPath,
-			CompileMS: compileMS,
-			RenderMS:  totalRenderMS,
+			TileID:       args.GalleryTile,
+			Component:    info.Name,
+			File:         args.Files[0],
+			PNGPath:      sheetPath,
+			DylibPath:    cb.dylibPath,
+			PreviewIndex: idx,
+			PreviewName:  info.Name,
+			CompileMS:    compileMS,
+			RenderMS:     totalRenderMS,
 		})
 	}
 
