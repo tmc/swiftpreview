@@ -5,9 +5,11 @@
 //
 // Usage:
 //
-//	swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [file.swift ...]
+//	swiftpreview mcp [-window] [-ax=true] [-xcode-skills] [-cache-dir dir] [file.swift ...]
 //	swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] <file.swift ...>
-//	swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at 0.94s] [-frames 0.08,0.51] [-accessibility-tree] [-view-hierarchy] [-accessibility-mode] [-lint] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+//	swiftpreview gallery [-scheme dark] [-ctl-socket path]
+//	swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at 0.94s] [-frames 0.08,0.51] [-accessibility-tree] [-view-hierarchy] [-accessibility-mode] [-lint] [-inline] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+//	swiftpreview test [-json] [-junit path] [-golden-dir dir] [-update] [-dep file.swift] [-jobs N] [path ...]
 //	swiftpreview list [-json] [-dep file.swift] [-jobs N] <file.swift ...>
 //	swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status> [arg]
 //	swiftpreview hook
@@ -68,6 +70,7 @@ type cliRenderedPreview struct {
 	Name              string             `json:"name"`
 	Location          string             `json:"location"`
 	PNGPath           string             `json:"png_path"`
+	AppliedOverrides  []string           `json:"applied_overrides,omitempty"`
 	Width             float64            `json:"width"`
 	Height            float64            `json:"height"`
 	PixelWidth        int                `json:"pixel_width,omitempty"`
@@ -141,9 +144,22 @@ func main() {
 		if err := runShow(args); err != nil {
 			log.Fatal(err)
 		}
+	case "gallery":
+		if err := runGallery(args); err != nil {
+			log.Fatal(err)
+		}
 	case "render":
 		if err := runRender(args); err != nil {
 			log.Fatal(err)
+		}
+	case "test":
+		if err := runTest(args); err != nil {
+			log.Fatal(err)
+		}
+	case "_worker":
+		if err := runWorker(args); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 	case "_render-dylib":
 		if err := runRenderDylib(args); err != nil {
@@ -182,9 +198,11 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, `Usage:
-  swiftpreview mcp [-window] [-ax=true] [-cache-dir dir] [-ctl-socket path] [file.swift ...]
+  swiftpreview mcp [-window] [-ax=true] [-xcode-skills] [-cache-dir dir] [-ctl-socket path] [file.swift ...]
   swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] [-ctl-socket path] <file.swift ...>
-  swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at dur] [-frames csv] [-accessibility-tree] [-view-hierarchy] [-accessibility-mode] [-lint] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+  swiftpreview gallery [-scheme dark] [-ctl-socket path]
+  swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-width 640] [-height 480] [-scale 2] [-fit] [-scheme dark] [-renderer hosting] [-color-space p3] [-at dur] [-frames csv] [-accessibility-tree] [-view-hierarchy] [-accessibility-mode] [-lint] [-inline] [-dep file.swift] [-jobs N] [-json] <file.swift ...>
+  swiftpreview test [-json] [-junit path] [-golden-dir dir] [-update] [-dep file.swift] [-jobs N] [path ...]
   swiftpreview list [-json] [-dep file.swift] [-jobs N] <file.swift ...>
   swiftpreview ctl [-socket path] <select|scheme|reload|screenshot|status> [arg]
   swiftpreview hook
@@ -198,11 +216,12 @@ func runMCP(args []string) {
 	showWindow := fs.Bool("window", false, "open a live interactive macOS preview window synced with MCP calls")
 	schemeName := fs.String("scheme", "dark", "initial window color scheme: dark or light")
 	axTools := fs.Bool("ax", true, "with -window, register ax_* accessibility tools (click, hover, drag, tree, OCR, screenshot) for the live window")
+	xcodeSkills := fs.Bool("xcode-skills", false, "lazily discover exported Xcode 27.3 skills via xcrun mcpbridge alongside built-in skills")
 	ctlSocket := fs.String("ctl-socket", "", "with -window, Unix socket path for swiftpreview ctl IPC")
 	_ = fs.Parse(args)
 
 	if *showWindow {
-		runMCPWithWindow(*cacheDir, *ctlSocket, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", *axTools, fs.Args())
+		runMCPWithWindow(*cacheDir, *ctlSocket, strings.ToLower(strings.TrimSpace(*schemeName)) != "light", *axTools, *xcodeSkills, fs.Args())
 		return
 	}
 
@@ -213,6 +232,7 @@ func runMCP(args []string) {
 			CacheDir:        *cacheDir,
 			RenderOnMain:    disp.Dispatch,
 			RenderWorkerExe: exe,
+			XcodeSkills:     *xcodeSkills,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -235,7 +255,7 @@ func runMCP(args []string) {
 	})
 }
 
-func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools bool, initialFiles []string) {
+func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills bool, initialFiles []string) {
 	exe, _ := os.Executable()
 	ui.Main(func() {
 		applyAppAppearance(dark)
@@ -262,6 +282,7 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools bool, initialFil
 			AXTools:         axTools,
 			MainThread:      ui.RunOnMain,
 			RenderWorkerExe: exe,
+			XcodeSkills:     xcodeSkills,
 		})
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -424,6 +445,8 @@ func runRender(args []string) error {
 	viewHierarchy := fs.Bool("view-hierarchy", false, "include live offscreen NSView subview hierarchy in -json output")
 	accessibilityMode := fs.Bool("accessibility-mode", false, "enable accessibility mode (high-contrast appearance) and capture accessibility tree")
 	lintFlag := fs.Bool("lint", false, "run visual-lint checks on rendered PNGs (default true in -json mode)")
+	inlineFlag := fs.Bool("inline", false, "display rendered PNGs inline in iTerm2 or Kitty terminals")
+	autoSPM := fs.Bool("auto-spm", true, "auto-discover SwiftPM package context")
 	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
 	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
 	var depFiles stringSliceFlag
@@ -437,7 +460,7 @@ func runRender(args []string) error {
 		return fmt.Errorf("render: at least one .swift file is required")
 	}
 
-	var explicitWidth, explicitHeight, explicitLint bool
+	var explicitWidth, explicitHeight, explicitLint, explicitScheme, explicitScale, explicitColorSpace bool
 	var pngFlags []string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -450,7 +473,15 @@ func runRender(args []string) error {
 		case "lint":
 			explicitLint = true
 			pngFlags = append(pngFlags, "-lint")
-		case "out", "out-file", "json", "scale", "fit", "at", "frames", "color-space", "renderer", "accessibility-tree", "view-hierarchy", "accessibility-mode":
+		case "scheme":
+			explicitScheme = true
+		case "scale":
+			explicitScale = true
+			pngFlags = append(pngFlags, "-scale")
+		case "color-space":
+			explicitColorSpace = true
+			pngFlags = append(pngFlags, "-color-space")
+		case "out", "out-file", "json", "fit", "at", "frames", "renderer", "accessibility-tree", "view-hierarchy", "accessibility-mode", "inline":
 			pngFlags = append(pngFlags, "-"+f.Name)
 		}
 	})
@@ -570,16 +601,34 @@ func runRender(args []string) error {
 		}
 	}
 
+	overrides := renderOverrides{
+		Width:             *width,
+		Height:            *height,
+		ExplicitSize:      explicitWidth || explicitHeight,
+		Fit:               *fit,
+		Scale:             *scale,
+		ExplicitScale:     explicitScale,
+		AccessibilityMode: *accessibilityMode,
+	}
+	if explicitScheme {
+		overrides.ColorScheme = *schemeName
+	}
+	if explicitColorSpace {
+		overrides.ColorSpace = colorSpace
+	}
+	appliedOverrides := overrides.appliedOverrides()
+
 	var retErr error
 	ui.Main(func() {
 		start := time.Now()
 		b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
 			CacheDir: *cacheDir,
 			DepFiles: depFiles,
+			AutoSPM:  *autoSPM,
 			Jobs:     *jobs,
 		}, files...)
 		if err != nil {
-			retErr = err
+			retErr = formatCompileError(err)
 			return
 		}
 		compileMS := time.Since(start).Milliseconds()
@@ -691,7 +740,7 @@ func runRender(args []string) error {
 
 			pngPath := *outFile
 			if pngPath == "" {
-				pngPath = filepath.Join(dir, fmt.Sprintf("%02d-%s.png", t.index, sanitizeName(e.Name)))
+				pngPath = filepath.Join(dir, overrideTaggedFilename(t.index, e.Name, overrides, ".png"))
 			}
 
 			var res ui.RenderResult
@@ -725,6 +774,7 @@ func runRender(args []string) error {
 				Name:              e.Name,
 				Location:          e.Location(),
 				PNGPath:           pngPath,
+				AppliedOverrides:  appliedOverrides,
 				Width:             res.Width,
 				Height:            res.Height,
 				PixelWidth:        res.PixelWidth,
@@ -777,6 +827,16 @@ func runRender(args []string) error {
 			}
 		}
 		retErr = tw.Flush()
+		if retErr == nil && *inlineFlag {
+			for _, r := range results {
+				if r.Error != "" || r.PNGPath == "" {
+					continue
+				}
+				if err := writeInlineImage(stdout, r.PNGPath); err != nil {
+					fmt.Fprintf(os.Stderr, "inline [%d %s]: %v\n", r.Index, r.Name, err)
+				}
+			}
+		}
 	})
 	return retErr
 }
@@ -964,6 +1024,7 @@ func runCompileList(args []string) error {
 	moduleName := fs.String("module-name", "", "Swift module name override")
 	salt := fs.String("salt", "", "cache salt for distinct dylib path")
 	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs")
+	autoSPM := fs.Bool("auto-spm", true, "auto-discover SwiftPM package context")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
 	if err := fs.Parse(args); err != nil {
@@ -981,9 +1042,10 @@ func runCompileList(args []string) error {
 		Salt:       *salt,
 		Jobs:       *jobs,
 		DepFiles:   depFiles,
+		AutoSPM:    *autoSPM,
 	}, files...)
 	if err != nil {
-		return err
+		return formatCompileError(err)
 	}
 	compileMS := time.Since(start).Milliseconds()
 

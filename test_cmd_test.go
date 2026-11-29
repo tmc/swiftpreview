@@ -1,0 +1,123 @@
+//go:build darwin && arm64
+
+package main
+
+import (
+	"encoding/xml"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func TestParsePreviewPragmas(t *testing.T) {
+	src := `// swiftpreview:audit AA
+// swiftpreview:assert not_blank
+
+import SwiftUI
+
+// swiftpreview:variants light,dark,large
+// swiftpreview:assert no_placeholders
+// swiftpreview:size 400x300
+#Preview("Card") {
+    Text("Hello")
+}
+
+// swiftpreview:audit AAA
+#Preview("Badge") {
+    Text("Badge")
+}
+`
+	fileLevel, perLine := parsePreviewPragmas(src)
+	if !fileLevel.Audit || fileLevel.AuditLevel != "AA" {
+		t.Errorf("fileLevel audit = (%v, %q), want (true, AA)", fileLevel.Audit, fileLevel.AuditLevel)
+	}
+	if !reflect.DeepEqual(fileLevel.Assertions, []string{"not_blank"}) {
+		t.Errorf("fileLevel assertions = %v, want [not_blank]", fileLevel.Assertions)
+	}
+
+	card := mergePragmas(fileLevel, perLine[9])
+	if !reflect.DeepEqual(card.Variants, []string{"light", "dark", "large"}) {
+		t.Errorf("card variants = %v, want [light dark large]", card.Variants)
+	}
+	if !reflect.DeepEqual(card.Assertions, []string{"not_blank", "no_placeholders"}) {
+		t.Errorf("card assertions = %v, want [not_blank no_placeholders]", card.Assertions)
+	}
+	if card.Width != 400 || card.Height != 300 {
+		t.Errorf("card size = %gx%g, want 400x300", card.Width, card.Height)
+	}
+
+	badge := mergePragmas(fileLevel, perLine[14])
+	if badge.AuditLevel != "AAA" {
+		t.Errorf("badge audit level = %q, want AAA", badge.AuditLevel)
+	}
+}
+
+func TestDiscoverPreviewFiles(t *testing.T) {
+	dir := t.TempDir()
+	withPreview := filepath.Join(dir, "A.swift")
+	withoutPreview := filepath.Join(dir, "B.swift")
+	ignoredDir := filepath.Join(dir, ".build")
+	if err := os.MkdirAll(ignoredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ignoredFile := filepath.Join(ignoredDir, "Ignored.swift")
+
+	_ = os.WriteFile(withPreview, []byte("import SwiftUI\n#Preview { Text(\"Hi\") }\n"), 0o644)
+	_ = os.WriteFile(withoutPreview, []byte("import Foundation\nstruct Foo {}\n"), 0o644)
+	_ = os.WriteFile(ignoredFile, []byte("import SwiftUI\n#Preview { Text(\"Skip\") }\n"), 0o644)
+
+	files, err := discoverPreviewFiles([]string{dir})
+	if err != nil {
+		t.Fatalf("discoverPreviewFiles: %v", err)
+	}
+	wantAbs, _ := filepath.Abs(withPreview)
+	if !reflect.DeepEqual(files, []string{wantAbs}) {
+		t.Errorf("discovered = %v, want [%s]", files, wantAbs)
+	}
+}
+
+func TestFormatJUnitXML(t *testing.T) {
+	rep := testSuiteReport{
+		Total:      2,
+		Passed:     1,
+		Failed:     1,
+		DurationMS: 250,
+		Cases: []testCaseResult{
+			{
+				File:       "/tmp/Card.swift",
+				Preview:    "Card",
+				Variant:    "dark",
+				Passed:     true,
+				DurationMS: 100,
+			},
+			{
+				File:       "/tmp/Card.swift",
+				Preview:    "Card",
+				Variant:    "light",
+				Passed:     false,
+				DurationMS: 150,
+				Failures:   []string{"assert \"contrast >= 4.5\": contrast 2.1 < 4.5"},
+			},
+		},
+	}
+
+	data, err := formatJUnitXML(rep)
+	if err != nil {
+		t.Fatalf("formatJUnitXML: %v", err)
+	}
+	if !strings.Contains(string(data), `tests="2"`) || !strings.Contains(string(data), `failures="1"`) {
+		t.Errorf("unexpected junit xml:\n%s", data)
+	}
+	var parsed junitTestSuites
+	if err := xml.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("unmarshal junit xml: %v", err)
+	}
+	if parsed.Tests != 2 || parsed.Failures != 1 || len(parsed.Suites) != 1 || len(parsed.Suites[0].Cases) != 2 {
+		t.Errorf("parsed junit mismatch: %+v", parsed)
+	}
+	if parsed.Suites[0].Cases[1].Failure == nil {
+		t.Error("expected failure element on second test case")
+	}
+}
