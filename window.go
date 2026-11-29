@@ -54,14 +54,18 @@ type liveWindow struct {
 	reloading     atomic.Bool
 	pendingReload atomic.Bool
 
-	bundle      *ui.State[*preview.Bundle]
-	selected    *ui.State[int]
-	darkMode    *ui.State[bool]
-	watching    *ui.State[bool]
-	isReloading *ui.State[bool]
-	justUpdated *ui.State[bool]
-	status      *ui.State[string]
-	loadError   *ui.State[string]
+	bundle       *ui.State[*preview.Bundle]
+	selected     *ui.State[int]
+	darkMode     *ui.State[bool]
+	watching     *ui.State[bool]
+	isReloading  *ui.State[bool]
+	justUpdated  *ui.State[bool]
+	status       *ui.State[string]
+	loadError    *ui.State[string]
+	annotations  *annotationStore
+	annotateMode *ui.State[bool]
+	selRect      *ui.State[[4]float64]
+	annotateNote *ui.State[string]
 }
 
 func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindow {
@@ -70,16 +74,20 @@ func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindo
 		initialStatus = "Compiling…"
 	}
 	return &liveWindow{
-		files:       files,
-		cacheDir:    cacheDir,
-		bundle:      ui.NewState[*preview.Bundle](nil),
-		selected:    ui.NewState(0),
-		darkMode:    ui.NewState(dark),
-		watching:    ui.NewState(watch),
-		isReloading: ui.NewState(false),
-		justUpdated: ui.NewState(false),
-		status:      ui.NewState(initialStatus),
-		loadError:   ui.NewState(""),
+		files:        files,
+		cacheDir:     cacheDir,
+		bundle:       ui.NewState[*preview.Bundle](nil),
+		selected:     ui.NewState(0),
+		darkMode:     ui.NewState(dark),
+		watching:     ui.NewState(watch),
+		isReloading:  ui.NewState(false),
+		justUpdated:  ui.NewState(false),
+		status:       ui.NewState(initialStatus),
+		loadError:    ui.NewState(""),
+		annotations:  newAnnotationStore(""),
+		annotateMode: ui.NewState(false),
+		selRect:      ui.NewState([4]float64{}),
+		annotateNote: ui.NewState(""),
 	}
 }
 
@@ -259,6 +267,109 @@ func (w *liveWindow) exportPNG() {
 	w.status.Set("Saved " + filepath.Base(outPath))
 }
 
+func (w *liveWindow) submitAnnotation() {
+	note := strings.TrimSpace(w.annotateNote.Peek())
+	rect := w.selRect.Peek()
+	if note == "" && rect[2] <= 0 && rect[3] <= 0 {
+		w.status.Set("Select a region or enter a note")
+		return
+	}
+
+	ann := HumanAnnotation{
+		PreviewName: "swiftpreview",
+		Rect:        rect,
+		Note:        note,
+	}
+	if len(w.files) > 0 {
+		ann.File = w.files[0]
+	}
+
+	b := w.bundle.Peek()
+	sel := w.selected.Peek()
+	if b != nil {
+		entries := b.Entries()
+		if sel >= 0 && sel < len(entries) {
+			entry := entries[sel]
+			ann.PreviewName = entry.Name
+			if loc := entry.Location(); loc != "" {
+				if file, _, ok := strings.Cut(loc, ":"); ok && file != "" {
+					ann.File = file
+				}
+			}
+			dark := w.darkMode.Peek()
+			scheme := ui.ColorSchemeLight
+			if dark {
+				scheme = ui.ColorSchemeDark
+			}
+			ts := time.Now().UnixNano()
+			snapPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-ann-src-%d.png", ts))
+			cropPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-ann-crop-%d.png", ts))
+			if res, err := ui.RenderHostingPNG(snapPath, entry.View().ColorScheme(scheme), ui.RenderOptions{
+				Fit:                      true,
+				Dark:                     dark,
+				Scale:                    2,
+				IncludeAccessibilityTree: true,
+			}); err == nil {
+				defer os.Remove(snapPath)
+				ann.HitNode = hitTestAccessibilityNodes(res.AccessibilityNodes, rect)
+				if err := cropAnnotationPNG(snapPath, rect, 2.0, cropPath); err == nil {
+					ann.CropPNGPath = cropPath
+				}
+			}
+		}
+	}
+
+	if _, err := w.annotations.Add(ann); err != nil {
+		w.status.Set(fmt.Sprintf("Annotation failed: %v", err))
+		return
+	}
+	w.annotateNote.Set("")
+	w.justUpdated.Set(true)
+	w.status.Set("Annotation sent to agent")
+}
+
+func (w *liveWindow) clearAnnotationSelection() {
+	w.selRect.Set([4]float64{})
+	w.annotateNote.Set("")
+}
+
+func (w *liveWindow) ctlAnnotations() ctlResponse {
+	resp := w.ctlStatus()
+	resp.Annotations = w.annotations.List()
+	return resp
+}
+
+func (w *liveWindow) ctlAnnotate(ann HumanAnnotation) (ctlResponse, error) {
+	if ann.PreviewName == "" {
+		if b := w.bundle.Peek(); b != nil {
+			entries := b.Entries()
+			sel := w.selected.Peek()
+			if sel >= 0 && sel < len(entries) {
+				ann.PreviewName = entries[sel].Name
+			}
+		}
+		if ann.PreviewName == "" {
+			ann.PreviewName = "swiftpreview"
+		}
+	}
+	if ann.File == "" && len(w.files) > 0 {
+		ann.File = w.files[0]
+	}
+	if _, err := w.annotations.Add(ann); err != nil {
+		return ctlResponse{}, err
+	}
+	w.justUpdated.Set(true)
+	w.status.Set("Annotation sent to agent")
+	return w.ctlAnnotations(), nil
+}
+
+func (w *liveWindow) ctlClearAnnotations() (ctlResponse, error) {
+	if err := w.annotations.Clear(); err != nil {
+		return ctlResponse{}, err
+	}
+	return w.ctlAnnotations(), nil
+}
+
 func (w *liveWindow) ctlStatus() ctlResponse {
 	b := w.bundle.Peek()
 	sel := w.selected.Peek()
@@ -414,6 +525,8 @@ func (w *liveWindow) view() ui.View {
 	updated := w.justUpdated.Get()
 	statusText := w.status.Get()
 	errText := w.loadError.Get()
+	annotateOn := w.annotateMode.Get()
+	rect := w.selRect.Get()
 
 	var entries []*preview.Entry
 	if b != nil {
@@ -527,11 +640,33 @@ func (w *liveWindow) view() ui.View {
 		title = entries[sel].Name
 	}
 
+	annotateBg := ui.ColorGray.Opacity(0.14)
+	annotateFg := ui.ColorGray
+	if annotateOn {
+		annotateBg = ui.ColorBlue.Opacity(0.24)
+		annotateFg = ui.ColorBlue
+	}
+	annotateToggle := ui.ButtonView(
+		ui.HStack(
+			ui.ImageSystem("pencil.and.outline").Font(ui.FontCaption).ForegroundStyle(annotateFg),
+			ui.Text("Annotate").Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+		).Spacing(5).
+			PaddingEdges(ui.EdgeHorizontal, 8).
+			PaddingEdges(ui.EdgeVertical, 3).
+			BackgroundRoundedRect(annotateBg, 10),
+		func() {
+			animateWindowState(ui.EaseInOutAnimation(0.15), func() {
+				ui.ToggleState(w.annotateMode)
+			})
+		},
+	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle click/drag annotation mode")
+
 	toolbar := ui.HStack(
 		ui.Text(title).Font(ui.FontHeadline),
 		ui.Spacer(),
 		statusView,
 		liveToggle,
+		annotateToggle,
 		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
 			nextDark := !w.darkMode.Peek()
 			w.darkMode.Set(nextDark)
@@ -608,10 +743,24 @@ func (w *liveWindow) view() ui.View {
 		Padding(12).
 		Opacity(pillOpacity)
 
+	annotationOverlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
+		w.selRect.Set(r)
+	})
+	annotationBar := buildAnnotationBar(
+		annotateOn,
+		dark,
+		rect,
+		w.annotateNote,
+		w.submitAnnotation,
+		w.clearAnnotationSelection,
+	)
+
 	stage = stage.
 		Opacity(stageOpacity).
 		ScaleEffect(stageScale).
-		OverlayAligned(pill, ui.AlignTopTrailing)
+		OverlayAligned(pill, ui.AlignTopTrailing).
+		OverlayAligned(annotationOverlay, ui.AlignTopLeading).
+		OverlayAligned(annotationBar, ui.AlignBottom)
 
 	detail := ui.VStack(
 		toolbar,
