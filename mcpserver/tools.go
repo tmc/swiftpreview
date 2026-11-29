@@ -87,7 +87,8 @@ type RenderPreviewInput struct {
 	ProfileGraph             bool                 `json:"profile_graph,omitempty" jsonschema:"Sample AttributeGraph counters around the render pass"`
 	ImagePolicy              string               `json:"image_policy,omitempty" jsonschema:"Image return policy: always (default), on_fail, or never"`
 	ExportFormat             string               `json:"export_format,omitempty" jsonschema:"Output format: png (default), pdf (vector PDF), or apng (animated PNG for frames/actions)"`
-	GalleryTile              string               `json:"gallery_tile,omitempty" jsonschema:"Optional tile ID to upsert into a running swiftpreview gallery"`
+	GalleryTile              string               `json:"gallery_tile,omitempty" jsonschema:"Optional tile ID to upsert into a running swiftpreview gallery (defaults to auto-publish when gallery is running; pass 'none' to opt out)"`
+	AgentID                  string               `json:"agent_id,omitempty" jsonschema:"Optional swarm agent identity shown on gallery tiles, ghost cursors, and the Active Agents sidebar"`
 	Backend                  string               `json:"backend,omitempty" jsonschema:"Render backend: direct (default) or xcode (opt-in xcrun mcpbridge passthrough)"`
 	IncludeAccessibilityTree bool                 `json:"include_accessibility_tree,omitempty" jsonschema:"Include the live offscreen NSAccessibility tree in the response"`
 	IncludeViewHierarchy     bool                 `json:"include_view_hierarchy,omitempty" jsonschema:"Include the live offscreen NSView subview hierarchy in the response"`
@@ -227,7 +228,8 @@ type EditAndRenderInput struct {
 	ProfileGraph             bool                 `json:"profile_graph,omitempty" jsonschema:"Sample AttributeGraph counters around the render pass"`
 	ImagePolicy              string               `json:"image_policy,omitempty" jsonschema:"Image return policy: always (default), on_fail, or never"`
 	ExportFormat             string               `json:"export_format,omitempty" jsonschema:"Output format: png (default), pdf, or apng"`
-	GalleryTile              string               `json:"gallery_tile,omitempty" jsonschema:"Optional tile ID to upsert into a running swiftpreview gallery"`
+	GalleryTile              string               `json:"gallery_tile,omitempty" jsonschema:"Optional tile ID to upsert into a running swiftpreview gallery (defaults to auto-publish when gallery is running; pass 'none' to opt out)"`
+	AgentID                  string               `json:"agent_id,omitempty" jsonschema:"Optional swarm agent identity shown on gallery tiles, ghost cursors, and the Active Agents sidebar"`
 	Backend                  string               `json:"backend,omitempty" jsonschema:"Render backend: direct (default) or xcode"`
 	IncludeAccessibilityTree bool                 `json:"include_accessibility_tree,omitempty" jsonschema:"Include the live offscreen NSAccessibility tree in the response"`
 	IncludeViewHierarchy     bool                 `json:"include_view_hierarchy,omitempty" jsonschema:"Include the live offscreen NSView subview hierarchy in the response"`
@@ -452,6 +454,13 @@ func (st *state) renderPreviewCore(ctx context.Context, args RenderPreviewInput)
 	if exportFmt == "apng" && strings.EqualFold(filepath.Ext(renderOutPath), ".apng") {
 		renderOutPath = strings.TrimSuffix(renderOutPath, filepath.Ext(renderOutPath)) + ".png"
 	}
+	fileForTile := ""
+	if len(args.Files) > 0 {
+		fileForTile = args.Files[0]
+	}
+	tileID := defaultGalleryTileID(args.GalleryTile, fileForTile, info.Name)
+	st.publishGalleryCursor(args.GalleryTile, tileID, args.AgentID, 0.5, 0.5, "rendering", info.Name)
+
 	outcome, err := st.renderEntry(ctx, cb.dylibPath, renderOutPath, idx, info.Name, entry, params)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, nil, err
@@ -628,14 +637,11 @@ func (st *state) renderPreviewCore(ctx context.Context, args RenderPreviewInput)
 	if lint != nil {
 		lintWarnings = lint.Warnings
 	}
-	fileForTile := ""
-	if len(args.Files) > 0 {
-		fileForTile = args.Files[0]
-	}
 	galleryPublished := false
 	if pngPath != "" {
 		galleryPublished = st.publishGalleryTile(args.GalleryTile, galleryTilePayload{
-			TileID:           args.GalleryTile,
+			TileID:           tileID,
+			AgentID:          args.AgentID,
 			Component:        info.Name,
 			File:             fileForTile,
 			PNGPath:          pngPath,
@@ -648,6 +654,19 @@ func (st *state) renderPreviewCore(ctx context.Context, args RenderPreviewInput)
 			AssertionsPassed: passedCount,
 			AssertionsFailed: failedCount,
 		})
+		if galleryPublished {
+			action := "hovering"
+			label := info.Name
+			if args.Audit || len(args.Assert) > 0 {
+				action = "auditing"
+				if failedCount > 0 {
+					label = fmt.Sprintf("%d failed", failedCount)
+				} else if passedCount > 0 {
+					label = fmt.Sprintf("%d✓ passed", passedCount)
+				}
+			}
+			st.publishGalleryCursor(args.GalleryTile, tileID, args.AgentID, 0.5, 0.5, action, label)
+		}
 	}
 
 	var annotations []HumanAnnotation
@@ -823,7 +842,8 @@ func (st *state) renderVariantsMatrix(
 	}
 	if len(args.Files) > 0 {
 		out.GalleryPublished = st.publishGalleryTile(args.GalleryTile, galleryTilePayload{
-			TileID:       args.GalleryTile,
+			TileID:       defaultGalleryTileID(args.GalleryTile, args.Files[0], info.Name),
+			AgentID:      args.AgentID,
 			Component:    info.Name,
 			File:         args.Files[0],
 			PNGPath:      sheetPath,
@@ -1040,6 +1060,7 @@ func (st *state) handleEditAndRender(ctx context.Context, args EditAndRenderInpu
 		ImagePolicy:              args.ImagePolicy,
 		ExportFormat:             args.ExportFormat,
 		GalleryTile:              args.GalleryTile,
+		AgentID:                  args.AgentID,
 		Backend:                  args.Backend,
 		IncludeAccessibilityTree: args.IncludeAccessibilityTree,
 		IncludeViewHierarchy:     args.IncludeViewHierarchy,

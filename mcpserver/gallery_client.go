@@ -4,6 +4,7 @@ package mcpserver
 
 import (
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -29,9 +30,20 @@ type galleryTilePayload struct {
 	UpdatedAt        time.Time `json:"updated_at"`
 }
 
+type galleryCursorPayload struct {
+	AgentID   string    `json:"agent_id"`
+	TileID    string    `json:"tile_id"`
+	X         float64   `json:"x"`
+	Y         float64   `json:"y"`
+	Action    string    `json:"action,omitempty"`
+	Label     string    `json:"label,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
 type galleryCtlReq struct {
-	Command string              `json:"command"`
-	Tile    *galleryTilePayload `json:"tile,omitempty"`
+	Command string                `json:"command"`
+	Tile    *galleryTilePayload   `json:"tile,omitempty"`
+	Cursor  *galleryCursorPayload `json:"cursor,omitempty"`
 }
 
 type galleryCtlResp struct {
@@ -39,21 +51,109 @@ type galleryCtlResp struct {
 	Error string `json:"error,omitempty"`
 }
 
+func resolveGalleryAgentID(explicit string) string {
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s
+	}
+	for _, env := range []string{"SWIFTPREVIEW_AGENT_ID", "AGY_SWARM_AGENT", "AGY_AGENT_NAME"} {
+		if s := strings.TrimSpace(os.Getenv(env)); s != "" {
+			return s
+		}
+	}
+	if sid := strings.TrimSpace(os.Getenv("ITERM_SESSION_ID")); sid != "" {
+		// ITERM_SESSION_ID may be "w0t0p0:UUID" or raw UUID.
+		if idx := strings.LastIndex(sid, ":"); idx >= 0 && idx+1 < len(sid) {
+			sid = sid[idx+1:]
+		}
+		if len(sid) > 8 {
+			sid = sid[:8]
+		}
+		if sid != "" {
+			return sid
+		}
+	}
+	return fmt.Sprintf("mcp-%d", os.Getpid())
+}
+
+func defaultGalleryTileID(explicitTile, file, component string) string {
+	if s := strings.TrimSpace(explicitTile); s != "" && !strings.EqualFold(s, "none") {
+		return s
+	}
+	base := ""
+	if file != "" {
+		base = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+	}
+	comp := sanitizeFilenamePortable(component)
+	if base != "" && comp != "" && !strings.EqualFold(base, comp) {
+		return sanitizeFilenamePortable(base + "-" + comp)
+	}
+	if comp != "" {
+		return comp
+	}
+	if base != "" {
+		return sanitizeFilenamePortable(base)
+	}
+	return "preview"
+}
+
 func (st *state) gallerySocketPath(explicitTile string) string {
+	if strings.EqualFold(strings.TrimSpace(explicitTile), "none") {
+		return ""
+	}
 	if s := strings.TrimSpace(st.opts.GallerySocket); s != "" {
 		return s
 	}
 	if s := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); s != "" {
 		return s
 	}
+	gallerySock := filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
+	if _, err := os.Stat(gallerySock); err == nil {
+		return gallerySock
+	}
 	if strings.TrimSpace(explicitTile) != "" {
-		gallerySock := filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
-		if _, err := os.Stat(gallerySock); err == nil {
-			return gallerySock
-		}
 		return filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock")
 	}
 	return ""
+}
+
+func sendGalleryCtl(sock string, req galleryCtlReq) bool {
+	conn, err := net.DialTimeout("unix", sock, 250*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return false
+	}
+	var resp galleryCtlResp
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		return false
+	}
+	return resp.OK
+}
+
+// publishGalleryCursor sends a best-effort ghost cursor / activity update to
+// a running swiftpreview gallery so swarm workers appear live in the sidebar
+// and animate across tiles as they compile, render, and audit.
+func (st *state) publishGalleryCursor(explicitTile, tileID, agentID string, x, y float64, action, label string) bool {
+	sock := st.gallerySocketPath(explicitTile)
+	if sock == "" {
+		return false
+	}
+	return sendGalleryCtl(sock, galleryCtlReq{
+		Command: "cursor_update",
+		Cursor: &galleryCursorPayload{
+			AgentID:   resolveGalleryAgentID(agentID),
+			TileID:    tileID,
+			X:         x,
+			Y:         y,
+			Action:    action,
+			Label:     label,
+			UpdatedAt: time.Now().UTC(),
+		},
+	})
 }
 
 // publishGalleryTile sends a best-effort tile_upsert command to a running
@@ -65,34 +165,14 @@ func (st *state) publishGalleryTile(explicitTile string, tile galleryTilePayload
 		return false
 	}
 	if tile.TileID == "" {
-		tile.TileID = strings.TrimSpace(explicitTile)
+		tile.TileID = defaultGalleryTileID(explicitTile, tile.File, tile.Component)
 	}
-	if tile.TileID == "" {
-		tile.TileID = sanitizeFilenamePortable(tile.Component)
-	}
-	if tile.AgentID == "" {
-		tile.AgentID = strings.TrimSpace(os.Getenv("SWIFTPREVIEW_AGENT_ID"))
-	}
+	tile.AgentID = resolveGalleryAgentID(tile.AgentID)
 	if tile.UpdatedAt.IsZero() {
 		tile.UpdatedAt = time.Now().UTC()
 	}
-
-	conn, err := net.DialTimeout("unix", sock, 500*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-
-	if err := json.NewEncoder(conn).Encode(galleryCtlReq{
+	return sendGalleryCtl(sock, galleryCtlReq{
 		Command: "tile_upsert",
 		Tile:    &tile,
-	}); err != nil {
-		return false
-	}
-	var resp galleryCtlResp
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		return false
-	}
-	return resp.OK
+	})
 }
