@@ -317,3 +317,145 @@ func TestCtlGalleryTilesAndAnnotations(t *testing.T) {
 		t.Fatalf("expected 0 tiles after remove, got %+v", resp)
 	}
 }
+
+func TestCtlGalleryCursorsAndLatestGallerySocket(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "sp-gc-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	t.Setenv("TMPDIR", sockDir)
+	t.Setenv("SWIFTPREVIEW_GALLERY", "")
+
+	gallerySock := filepath.Join(sockDir, "gallery.sock")
+	previewSock := filepath.Join(sockDir, "preview.sock")
+
+	gw := newGalleryWindow(true, filepath.Join(t.TempDir(), "annotations.json"))
+	gallerySrv, err := startCtlServer(gallerySock, true, gw)
+	if err != nil {
+		t.Fatalf("startCtlServer(gallery): %v", err)
+	}
+	defer gallerySrv.Close()
+
+	// Both latestCtlSocketPath and latestGallerySocketPath should point to gallerySock.
+	if target, err := os.Readlink(latestGallerySocketPath()); err != nil || target != gallerySock {
+		t.Fatalf("latestGallerySocketPath symlink = (%q, %v), want %q", target, err, gallerySock)
+	}
+	if target, err := os.Readlink(latestCtlSocketPath()); err != nil || target != gallerySock {
+		t.Fatalf("latestCtlSocketPath symlink = (%q, %v), want %q", target, err, gallerySock)
+	}
+
+	// A regular preview window updates latestCtlSocketPath, NOT latestGallerySocketPath.
+	previewSrv, err := startCtlServer(previewSock, true, &fakeCtlTarget{})
+	if err != nil {
+		t.Fatalf("startCtlServer(preview): %v", err)
+	}
+	defer previewSrv.Close()
+
+	if target, err := os.Readlink(latestCtlSocketPath()); err != nil || target != previewSock {
+		t.Fatalf("latestCtlSocketPath after preview = (%q, %v), want %q", target, err, previewSock)
+	}
+	if target, err := os.Readlink(latestGallerySocketPath()); err != nil || target != gallerySock {
+		t.Fatalf("latestGallerySocketPath should still point to %q, got (%q, %v)", gallerySock, target, err)
+	}
+	if got := defaultGallerySocket(); got != latestGallerySocketPath() {
+		t.Fatalf("defaultGallerySocket() = %q, want %q", got, latestGallerySocketPath())
+	}
+
+	// Empty socketPath in ctlTileUpsert, ctlCursorUpdate, ctlCursors routes to gallery via defaultGallerySocket().
+	resp, err := ctlTileUpsert("", GalleryTile{
+		TileID:    "tile-weather",
+		AgentID:   "weather-author",
+		Component: "WeatherCard",
+	})
+	if err != nil {
+		t.Fatalf("ctlTileUpsert(''): %v", err)
+	}
+	if !resp.OK || len(resp.Tiles) != 1 {
+		t.Fatalf("unexpected ctlTileUpsert response: %+v", resp)
+	}
+
+	resp, err = ctlCursorUpdate("", GhostCursor{
+		AgentID: "weather-author",
+		TileID:  "tile-weather",
+		X:       1.4,
+		Y:       -0.2,
+		Action:  "clicking",
+		Label:   "Refresh button",
+	})
+	if err != nil {
+		t.Fatalf("ctlCursorUpdate(''): %v", err)
+	}
+	if !resp.OK || len(resp.Cursors) != 1 {
+		t.Fatalf("unexpected ctlCursorUpdate response: %+v", resp)
+	}
+	c := resp.Cursors[0]
+	if c.AgentID != "weather-author" || c.TileID != "tile-weather" || c.X != 1 || c.Y != 0 || c.ColorHex == "" {
+		t.Fatalf("unexpected cursor payload: %+v", c)
+	}
+
+	// JSON-in-Arg fallback for cursor_update.
+	resp, err = sendCtlRequest(gallerySock, ctlRequest{
+		Command: "cursor_update",
+		Arg:     `{"agent_id":"auditor-1","tile_id":"tile-weather","x":0.5,"y":0.5,"action":"auditing"}`,
+	})
+	if err != nil {
+		t.Fatalf("cursor_update via Arg: %v", err)
+	}
+	if !resp.OK || len(resp.Cursors) != 2 {
+		t.Fatalf("expected 2 cursors after Arg update, got %+v", resp)
+	}
+
+	// ctlCursors via default gallery socket.
+	resp, err = ctlCursors("")
+	if err != nil {
+		t.Fatalf("ctlCursors(''): %v", err)
+	}
+	if !resp.OK || len(resp.Cursors) != 2 || resp.Cursors[0].AgentID != "auditor-1" || resp.Cursors[1].AgentID != "weather-author" {
+		t.Fatalf("unexpected ctlCursors response: %+v", resp)
+	}
+
+	// Non-gallery target rejects cursor commands cleanly.
+	resp, err = ctlCursors(previewSock)
+	if err != nil {
+		t.Fatalf("ctlCursors(previewSock) transport error: %v", err)
+	}
+	if resp.OK || !strings.Contains(resp.Error, "not supported") {
+		t.Fatalf("expected unsupported error on non-gallery target, got %+v", resp)
+	}
+
+	// SWIFTPREVIEW_GALLERY overrides defaultGallerySocket().
+	t.Setenv("SWIFTPREVIEW_GALLERY", "/tmp/custom-gallery.sock")
+	if got := defaultGallerySocket(); got != "/tmp/custom-gallery.sock" {
+		t.Fatalf("defaultGallerySocket() with env = %q, want /tmp/custom-gallery.sock", got)
+	}
+	t.Setenv("SWIFTPREVIEW_GALLERY", "")
+
+	// Closing gallerySrv removes latestGallerySocketPath and defaultGallerySocket falls back to latestCtlSocketPath.
+	if err := gallerySrv.Close(); err != nil {
+		t.Fatalf("gallerySrv.Close: %v", err)
+	}
+	if _, err := os.Lstat(latestGallerySocketPath()); !os.IsNotExist(err) {
+		t.Fatalf("expected latestGallerySocketPath to be removed after Close, err=%v", err)
+	}
+	if got := defaultGallerySocket(); got != latestCtlSocketPath() {
+		t.Fatalf("defaultGallerySocket() fallback = %q, want %q", got, latestCtlSocketPath())
+	}
+}
+
+func TestParseCtlCursorArgs(t *testing.T) {
+	c, err := parseCtlCursorArgs([]string{"agent-1", "tile-1", "0.25", "0.75", "clicking", "Submit", "Button"})
+	if err != nil {
+		t.Fatalf("parseCtlCursorArgs: %v", err)
+	}
+	if c.AgentID != "agent-1" || c.TileID != "tile-1" || c.X != 0.25 || c.Y != 0.75 || c.Action != "clicking" || c.Label != "Submit Button" {
+		t.Fatalf("unexpected parsed cursor: %+v", c)
+	}
+
+	if _, err := parseCtlCursorArgs([]string{"agent-1", "tile-1", "0.25"}); err == nil {
+		t.Fatal("expected error for too few args")
+	}
+	if _, err := parseCtlCursorArgs([]string{"agent-1", "tile-1", "bad", "0.5"}); err == nil {
+		t.Fatal("expected error for invalid x")
+	}
+}

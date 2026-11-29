@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ type ctlRequest struct {
 	Arg        string           `json:"arg,omitempty"`
 	Tile       *GalleryTile     `json:"tile,omitempty"`
 	Annotation *HumanAnnotation `json:"annotation,omitempty"`
+	Cursor     *GhostCursor     `json:"cursor,omitempty"`
 }
 
 type ctlPreviewInfo struct {
@@ -38,6 +40,7 @@ type ctlResponse struct {
 	Previews      []ctlPreviewInfo  `json:"previews,omitempty"`
 	Tiles         []GalleryTile     `json:"tiles,omitempty"`
 	Annotations   []HumanAnnotation `json:"annotations,omitempty"`
+	Cursors       []GhostCursor     `json:"cursors,omitempty"`
 }
 
 type ctlTarget interface {
@@ -60,6 +63,11 @@ type ctlAnnotationTarget interface {
 	ctlClearAnnotations() (ctlResponse, error)
 }
 
+type ctlCursorTarget interface {
+	ctlCursorUpdate(c GhostCursor) (ctlResponse, error)
+	ctlCursors() ctlResponse
+}
+
 func defaultCtlSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-ctl-%d.sock", os.Getpid()))
 }
@@ -68,14 +76,53 @@ func latestCtlSocketPath() string {
 	return filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock")
 }
 
+func latestGallerySocketPath() string {
+	return filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
+}
+
+// defaultGallerySocket resolves the gallery ctl socket path, checking
+// SWIFTPREVIEW_GALLERY first, then the dedicated gallery symlink, and finally
+// falling back to the latest generic ctl socket.
+func defaultGallerySocket() string {
+	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); env != "" {
+		return env
+	}
+	gallerySock := latestGallerySocketPath()
+	if _, err := os.Stat(gallerySock); err == nil {
+		return gallerySock
+	}
+	return latestCtlSocketPath()
+}
+
+func updateSocketSymlink(linkPath, socketPath string) {
+	if linkPath == "" || socketPath == "" {
+		return
+	}
+	tmpLink := fmt.Sprintf("%s.%d.tmp", linkPath, os.Getpid())
+	_ = os.Remove(tmpLink)
+	if err := os.Symlink(socketPath, tmpLink); err == nil {
+		_ = os.Rename(tmpLink, linkPath)
+	}
+}
+
+func removeSocketSymlink(linkPath, socketPath string) {
+	if linkPath == "" || socketPath == "" {
+		return
+	}
+	if target, err := os.Readlink(linkPath); err == nil && target == socketPath {
+		_ = os.Remove(linkPath)
+	}
+}
+
 type ctlServer struct {
-	socketPath   string
-	latestPath   string
-	updateLatest bool
-	ln           net.Listener
-	target       ctlTarget
-	closeOnce    sync.Once
-	wg           sync.WaitGroup
+	socketPath        string
+	latestPath        string
+	latestGalleryPath string
+	updateLatest      bool
+	ln                net.Listener
+	target            ctlTarget
+	closeOnce         sync.Once
+	wg                sync.WaitGroup
 }
 
 func startCtlServer(socketPath string, updateLatest bool, target ctlTarget) (*ctlServer, error) {
@@ -104,12 +151,14 @@ func startCtlServer(socketPath string, updateLatest bool, target ctlTarget) (*ct
 		ln:           ln,
 		target:       target,
 	}
+	if _, isGallery := target.(ctlTileTarget); isGallery {
+		s.latestGalleryPath = latestGallerySocketPath()
+	}
 
 	if updateLatest {
-		tmpLink := fmt.Sprintf("%s.%d.tmp", s.latestPath, os.Getpid())
-		_ = os.Remove(tmpLink)
-		if err := os.Symlink(socketPath, tmpLink); err == nil {
-			_ = os.Rename(tmpLink, s.latestPath)
+		updateSocketSymlink(s.latestPath, socketPath)
+		if s.latestGalleryPath != "" {
+			updateSocketSymlink(s.latestGalleryPath, socketPath)
 		}
 	}
 
@@ -278,10 +327,39 @@ func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 		}
 		resp.OK = true
 		return resp
+	case "cursor_update":
+		ct, ok := s.target.(ctlCursorTarget)
+		if !ok {
+			return ctlResponse{OK: false, Error: "cursor_update not supported by this window"}
+		}
+		var cursor GhostCursor
+		if req.Cursor != nil {
+			cursor = *req.Cursor
+		} else if strings.TrimSpace(req.Arg) != "" {
+			if err := json.Unmarshal([]byte(req.Arg), &cursor); err != nil {
+				return ctlResponse{OK: false, Error: fmt.Sprintf("invalid cursor JSON: %v", err)}
+			}
+		} else {
+			return ctlResponse{OK: false, Error: "cursor_update requires a cursor payload"}
+		}
+		resp, err := ct.ctlCursorUpdate(cursor)
+		if err != nil {
+			return ctlResponse{OK: false, Error: err.Error()}
+		}
+		resp.OK = true
+		return resp
+	case "cursors":
+		ct, ok := s.target.(ctlCursorTarget)
+		if !ok {
+			return ctlResponse{OK: false, Error: "cursors not supported by this window"}
+		}
+		resp := ct.ctlCursors()
+		resp.OK = true
+		return resp
 	default:
 		return ctlResponse{
 			OK:    false,
-			Error: fmt.Sprintf("unknown ctl command %q (valid: select, scheme, reload, screenshot, status, tile_upsert, tile_remove, tiles, annotations, annotate, clear_annotations)", req.Command),
+			Error: fmt.Sprintf("unknown ctl command %q (valid: select, scheme, reload, screenshot, status, tile_upsert, tile_remove, tiles, annotations, annotate, clear_annotations, cursor_update, cursors)", req.Command),
 		}
 	}
 }
@@ -293,9 +371,8 @@ func (s *ctlServer) Close() error {
 		s.wg.Wait()
 		_ = os.Remove(s.socketPath)
 		if s.updateLatest {
-			if target, err := os.Readlink(s.latestPath); err == nil && target == s.socketPath {
-				_ = os.Remove(s.latestPath)
-			}
+			removeSocketSymlink(s.latestPath, s.socketPath)
+			removeSocketSymlink(s.latestGalleryPath, s.socketPath)
 		}
 	})
 	return retErr
@@ -324,6 +401,9 @@ func sendCtlRequest(socketPath string, req ctlRequest) (ctlResponse, error) {
 }
 
 func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tile_upsert",
 		Tile:    &tile,
@@ -331,6 +411,9 @@ func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
 }
 
 func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tile_remove",
 		Arg:     tileID,
@@ -338,6 +421,9 @@ func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
 }
 
 func ctlTiles(socketPath string) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tiles",
 	})
@@ -360,4 +446,55 @@ func ctlClearAnnotations(socketPath string) (ctlResponse, error) {
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "clear_annotations",
 	})
+}
+
+func ctlCursorUpdate(socketPath string, c GhostCursor) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
+	return sendCtlRequest(socketPath, ctlRequest{
+		Command: "cursor_update",
+		Cursor:  &c,
+	})
+}
+
+func ctlCursors(socketPath string) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
+	return sendCtlRequest(socketPath, ctlRequest{
+		Command: "cursors",
+	})
+}
+
+// parseCtlCursorArgs parses positional arguments for `swiftpreview ctl cursor`:
+// <agent_id> <tile_id> <x> <y> [action] [label...].
+func parseCtlCursorArgs(args []string) (GhostCursor, error) {
+	if len(args) < 4 {
+		return GhostCursor{}, fmt.Errorf("ctl cursor: usage: <agent_id> <tile_id> <x> <y> [action] [label]")
+	}
+	x, err := strconv.ParseFloat(args[2], 64)
+	if err != nil {
+		return GhostCursor{}, fmt.Errorf("ctl cursor: invalid x %q: %w", args[2], err)
+	}
+	y, err := strconv.ParseFloat(args[3], 64)
+	if err != nil {
+		return GhostCursor{}, fmt.Errorf("ctl cursor: invalid y %q: %w", args[3], err)
+	}
+	c := GhostCursor{
+		AgentID: strings.TrimSpace(args[0]),
+		TileID:  strings.TrimSpace(args[1]),
+		X:       x,
+		Y:       y,
+	}
+	if len(args) >= 5 {
+		c.Action = strings.TrimSpace(args[4])
+	}
+	if len(args) >= 6 {
+		c.Label = strings.TrimSpace(strings.Join(args[5:], " "))
+	}
+	if c.AgentID == "" {
+		return GhostCursor{}, fmt.Errorf("ctl cursor: agent_id is required")
+	}
+	return c, nil
 }

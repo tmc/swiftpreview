@@ -5,11 +5,13 @@ package main
 import (
 	"flag"
 	"fmt"
+	"hash/fnv"
 	"image/png"
 	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +19,71 @@ import (
 
 	ui "github.com/tmc/swiftui"
 )
+
+const defaultCursorTTL = 6 * time.Second
+
+// GhostCursor represents a live multiplayer agent cursor overlaid on a gallery tile.
+type GhostCursor struct {
+	AgentID   string    `json:"agent_id"`
+	TileID    string    `json:"tile_id"`
+	X         float64   `json:"x"`                // normalized 0..1 within tile image
+	Y         float64   `json:"y"`                // normalized 0..1 within tile image
+	Action    string    `json:"action,omitempty"` // e.g. "compiling", "rendering", "clicking", "hovering", "auditing"
+	Label     string    `json:"label,omitempty"`  // short status text
+	ColorHex  string    `json:"color_hex,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+var ghostCursorPalette = []string{
+	"#3B82F6", // vivid blue
+	"#EC4899", // vivid pink
+	"#10B981", // emerald
+	"#F59E0B", // amber
+	"#8B5CF6", // violet
+	"#06B6D4", // cyan
+	"#EF4444", // coral red
+	"#F97316", // tangerine
+}
+
+func ghostCursorColor(agentID string) string {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(agentID))
+	return ghostCursorPalette[h.Sum32()%uint32(len(ghostCursorPalette))]
+}
+
+func clampUnit(v float64) float64 {
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func parseHexColor(hex string) ui.Color {
+	s := strings.TrimPrefix(strings.TrimSpace(hex), "#")
+	if len(s) != 6 {
+		return ui.ColorBlue
+	}
+	v, err := strconv.ParseUint(s, 16, 32)
+	if err != nil {
+		return ui.ColorBlue
+	}
+	r := float64((v>>16)&0xff) / 255.0
+	g := float64((v>>8)&0xff) / 255.0
+	b := float64(v&0xff) / 255.0
+	return ui.ColorRGB(r, g, b)
+}
+
+func isActiveCursorAction(action string) bool {
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "clicking", "compiling", "rendering", "auditing":
+		return true
+	default:
+		return false
+	}
+}
 
 // GalleryTile represents a single live preview card pushed by an agent or
 // worker into the multi-agent gallery dashboard.
@@ -66,6 +133,8 @@ type galleryWindow struct {
 	mu          sync.RWMutex
 	tiles       map[string]GalleryTile
 	order       []string
+	cursors     map[string]GhostCursor
+	cursorTTL   time.Duration
 	annotations *annotationStore
 
 	revision     *ui.State[int64]
@@ -81,6 +150,8 @@ type galleryWindow struct {
 func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 	return &galleryWindow{
 		tiles:        make(map[string]GalleryTile),
+		cursors:      make(map[string]GhostCursor),
+		cursorTTL:    defaultCursorTTL,
 		annotations:  newAnnotationStore(persistPath),
 		revision:     ui.NewState[int64](0),
 		darkMode:     ui.NewState(dark),
@@ -91,6 +162,94 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		annotateNote: ui.NewState(""),
 		status:       ui.NewState(""),
 	}
+}
+
+// UpdateCursor records or updates an agent's ghost cursor position and bumps the
+// gallery revision so the overlay refreshes.
+func (g *galleryWindow) UpdateCursor(c GhostCursor) error {
+	c.AgentID = strings.TrimSpace(c.AgentID)
+	if c.AgentID == "" {
+		return fmt.Errorf("gallery: agent_id is required")
+	}
+	c.TileID = strings.TrimSpace(c.TileID)
+	c.Action = strings.TrimSpace(c.Action)
+	c.Label = strings.TrimSpace(c.Label)
+	c.ColorHex = strings.TrimSpace(c.ColorHex)
+	c.X = clampUnit(c.X)
+	c.Y = clampUnit(c.Y)
+	if c.ColorHex == "" {
+		c.ColorHex = ghostCursorColor(c.AgentID)
+	}
+	if c.UpdatedAt.IsZero() {
+		c.UpdatedAt = time.Now().UTC()
+	}
+
+	g.mu.Lock()
+	if g.cursors == nil {
+		g.cursors = make(map[string]GhostCursor)
+	}
+	g.cursors[c.AgentID] = c
+	g.mu.Unlock()
+
+	g.revision.Update(func(v int64) int64 { return v + 1 })
+	return nil
+}
+
+func (g *galleryWindow) effectiveCursorTTL() time.Duration {
+	if g.cursorTTL > 0 {
+		return g.cursorTTL
+	}
+	return defaultCursorTTL
+}
+
+// pruneExpiredCursors deletes any ghost cursors older than cursorTTL as of now
+// and returns how many entries were removed.
+func (g *galleryWindow) pruneExpiredCursors(now time.Time) int {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	ttl := g.effectiveCursorTTL()
+
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	pruned := 0
+	for id, c := range g.cursors {
+		if now.Sub(c.UpdatedAt) > ttl {
+			delete(g.cursors, id)
+			pruned++
+		}
+	}
+	return pruned
+}
+
+// ActiveCursors returns non-expired ghost cursors for tileID (or all active
+// cursors if tileID == ""), sorted deterministically by AgentID, while pruning
+// expired entries.
+func (g *galleryWindow) ActiveCursors(tileID string, now time.Time) []GhostCursor {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tileID = strings.TrimSpace(tileID)
+	ttl := g.effectiveCursorTTL()
+
+	g.mu.Lock()
+	var out []GhostCursor
+	for id, c := range g.cursors {
+		if now.Sub(c.UpdatedAt) > ttl {
+			delete(g.cursors, id)
+			continue
+		}
+		if tileID == "" || c.TileID == tileID {
+			out = append(out, c)
+		}
+	}
+	g.mu.Unlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].AgentID < out[j].AgentID
+	})
+	return out
 }
 
 // UpsertTile inserts or updates a tile in the gallery and triggers a UI refresh.
@@ -244,7 +403,7 @@ func (g *galleryWindow) clearSelection() {
 	g.annotateNote.Set("")
 }
 
-// ctlTarget, ctlTileTarget, and ctlAnnotationTarget implementations.
+// ctlTarget, ctlTileTarget, ctlAnnotationTarget, and ctlCursorTarget implementations.
 
 func (g *galleryWindow) ctlStatus() ctlResponse {
 	tiles := g.Tiles()
@@ -263,6 +422,7 @@ func (g *galleryWindow) ctlStatus() ctlResponse {
 		DarkMode:      g.darkMode.Peek(),
 		Tiles:         tiles,
 		Annotations:   g.annotations.List(),
+		Cursors:       g.ActiveCursors("", time.Now().UTC()),
 	}
 }
 
@@ -395,6 +555,85 @@ func (g *galleryWindow) ctlClearAnnotations() (ctlResponse, error) {
 	return g.ctlAnnotations(), nil
 }
 
+func (g *galleryWindow) ctlCursorUpdate(c GhostCursor) (ctlResponse, error) {
+	if err := g.UpdateCursor(c); err != nil {
+		return ctlResponse{}, err
+	}
+	return g.ctlCursors(), nil
+}
+
+func (g *galleryWindow) ctlCursors() ctlResponse {
+	resp := g.ctlStatus()
+	resp.Cursors = g.ActiveCursors("", time.Now().UTC())
+	return resp
+}
+
+// buildGhostCursorsOverlay renders Figma-style multiplayer agent pointers,
+// optional action pulse rings, and floating agent badges within a width x height
+// tile image frame.
+func buildGhostCursorsOverlay(cursors []GhostCursor, width, height float64) ui.View {
+	if len(cursors) == 0 || width <= 0 || height <= 0 {
+		return ui.Rectangle().
+			ForegroundStyle(ui.ColorClear).
+			FrameSize(width, height).
+			AllowsHitTesting(false)
+	}
+
+	markers := make([]ui.Viewable, 0, len(cursors))
+	for _, c := range cursors {
+		accent := parseHexColor(c.ColorHex)
+		px := clampUnit(c.X) * width
+		py := clampUnit(c.Y) * height
+
+		pointer := ui.ImageSystem("cursorarrow").
+			Font(ui.SystemFont(13)).
+			FontWeight(ui.WeightBold).
+			ForegroundStyle(accent).
+			Shadow(ui.ColorWhite, 1.5, 0, 0).
+			Shadow(ui.ColorBlack.Opacity(0.45), 2, 0, 1)
+
+		var pointerView ui.Viewable = pointer
+		if isActiveCursorAction(c.Action) {
+			pulseRing := ui.Circle().
+				Stroke(accent.Opacity(0.55), 2).
+				BackgroundColor(accent.Opacity(0.14)).
+				CornerRadius(11).
+				FrameSize(22, 22).
+				Offset(-4, -4)
+			pointerView = ui.ZStack(pulseRing, pointer).Alignment(ui.AlignTopLeading)
+		}
+
+		badgeText := c.AgentID
+		if c.Label != "" {
+			badgeText = c.AgentID + " · " + c.Label
+		} else if c.Action != "" {
+			badgeText = c.AgentID + " · " + c.Action
+		}
+
+		pill := ui.Text(badgeText).
+			Font(ui.FontCaption2).
+			FontWeight(ui.WeightSemibold).
+			ForegroundStyle(ui.ColorWhite).
+			LineLimit(1).
+			PaddingEdges(ui.EdgeHorizontal, 6).
+			PaddingEdges(ui.EdgeVertical, 2).
+			BackgroundRoundedRect(accent, 6).
+			Shadow(ui.ColorBlack.Opacity(0.28), 3, 0, 1)
+
+		marker := ui.HStack(pointerView, pill).
+			Alignment(ui.VerticalTop).
+			Spacing(3).
+			Offset(px, py)
+		markers = append(markers, marker)
+	}
+
+	return ui.ZStack(markers...).
+		Alignment(ui.AlignTopLeading).
+		FrameSize(width, height).
+		Clipped().
+		AllowsHitTesting(false)
+}
+
 // scaledImageView loads pngPath via ui.ImageFromFile and scales it to fit
 // within maxW x maxH points. If the file is missing or unreadable, it renders
 // a placeholder instead of failing view materialization.
@@ -452,6 +691,11 @@ func (g *galleryWindow) view() ui.View {
 	allTiles := g.Tiles()
 	total, passing, issues := g.tileCounts(allTiles)
 	visibleTiles := g.filterTiles(allTiles, filterMode)
+	activeCursors := g.ActiveCursors("", time.Now().UTC())
+	cursorsByTile := make(map[string][]GhostCursor, len(activeCursors))
+	for _, c := range activeCursors {
+		cursorsByTile[c.TileID] = append(cursorsByTile[c.TileID], c)
+	}
 
 	bg := ui.ColorRGB(0.95, 0.95, 0.97)
 	cardBg := ui.ColorWhite
@@ -513,8 +757,23 @@ func (g *galleryWindow) view() ui.View {
 		ui.ImageSystem("square.grid.2x2.fill").ForegroundStyle(ui.ColorBlue),
 		ui.Text("swiftpreview gallery").Font(ui.FontHeadline),
 		ui.Text(summaryText).Font(ui.FontCaption).ForegroundStyleNamed("secondary").LineLimit(1),
-		ui.Spacer(),
 	}
+	if len(activeCursors) > 0 {
+		agentsLabel := fmt.Sprintf("%d agents active", len(activeCursors))
+		if len(activeCursors) == 1 {
+			agentsLabel = "1 agent active"
+		}
+		toolbarItems = append(toolbarItems,
+			ui.HStack(
+				ui.Circle().ForegroundStyle(ui.ColorGreen).FrameSize(6, 6),
+				ui.Text(agentsLabel).Font(ui.FontCaption).FontWeight(ui.WeightMedium).LineLimit(1),
+			).Spacing(5).
+				PaddingEdges(ui.EdgeHorizontal, 8).
+				PaddingEdges(ui.EdgeVertical, 3).
+				BackgroundRoundedRect(ui.ColorGreen.Opacity(0.16), 8),
+		)
+	}
+	toolbarItems = append(toolbarItems, ui.Spacer())
 	if statusText != "" {
 		toolbarItems = append(toolbarItems,
 			ui.Text(statusText).Font(ui.FontCaption).ForegroundStyle(ui.ColorGreen).LineLimit(1),
@@ -542,11 +801,11 @@ func (g *galleryWindow) view() ui.View {
 	var body ui.View
 	if focusedID != "" {
 		if tile, ok := g.Tile(focusedID); ok {
-			body = g.focusedTileView(tile, dark, annotateOn, rect)
+			body = g.focusedTileView(tile, dark, annotateOn, rect, cursorsByTile[tile.TileID])
 		}
 	}
 	if focusedID == "" {
-		body = g.gridView(visibleTiles, dark, cardBg, cardBorder)
+		body = g.gridView(visibleTiles, dark, cardBg, cardBorder, cursorsByTile)
 	}
 
 	return ui.VStack(
@@ -556,7 +815,7 @@ func (g *galleryWindow) view() ui.View {
 	).Spacing(0).FillSize().BackgroundColor(bg).ColorScheme(scheme)
 }
 
-func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBorder ui.Color) ui.View {
+func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursorsByTile map[string][]GhostCursor) ui.View {
 	if len(tiles) == 0 {
 		return ui.VStack(
 			ui.Spacer(),
@@ -572,7 +831,7 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBor
 	cards := make([]ui.Viewable, 0, len(tiles))
 	for _, tile := range tiles {
 		t := tile
-		cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder))
+		cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder, cursorsByTile[t.TileID]))
 	}
 
 	columns := []ui.GridItem{ui.AdaptiveGridItem(310, 440)}
@@ -581,7 +840,7 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBor
 	).Axes(ui.AxisVertical).FillSize()
 }
 
-func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color) ui.View {
+func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color, cursors []GhostCursor) ui.View {
 	statusIcon := "checkmark.circle.fill"
 	statusColor := ui.ColorGreen
 	if t.hasError() {
@@ -615,6 +874,9 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 	).Spacing(6)
 
 	thumb := scaledImageView(t.PNGPath, 290, 185, dark)
+	if len(cursors) > 0 {
+		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, 290, 185), ui.AlignTopLeading)
+	}
 
 	timing := fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)
 	footerItems := []ui.Viewable{
@@ -677,7 +939,7 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 	}).ButtonStyle(ui.ButtonStylePlain)
 }
 
-func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, rect [4]float64) ui.View {
+func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, rect [4]float64, cursors []GhostCursor) ui.View {
 	agentLabel := strings.TrimSpace(t.AgentID)
 	if agentLabel == "" {
 		agentLabel = t.TileID
@@ -713,9 +975,13 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, re
 		sz := geo.Size()
 		imgW := math.Max(200, sz.Width-48)
 		imgH := math.Max(180, sz.Height-96)
+		imgView := scaledImageView(t.PNGPath, imgW, imgH, dark)
+		if len(cursors) > 0 {
+			imgView = imgView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH), ui.AlignTopLeading)
+		}
 		return ui.VStack(
 			ui.Spacer(),
-			scaledImageView(t.PNGPath, imgW, imgH, dark),
+			imgView,
 			ui.Spacer(),
 		).FillSize()
 	}).FillSize()
@@ -759,6 +1025,23 @@ func runGallery(args []string) error {
 		} else {
 			defer ctlSrv.Close()
 		}
+
+		stopExpiry := make(chan struct{})
+		defer close(stopExpiry)
+		go func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopExpiry:
+					return
+				case now := <-ticker.C:
+					if win.pruneExpiredCursors(now.UTC()) > 0 {
+						win.revision.Update(func(v int64) int64 { return v + 1 })
+					}
+				}
+			}
+		}()
 
 		runErr = ui.Run(ui.App{
 			StandardMenus: true,
