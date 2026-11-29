@@ -186,3 +186,134 @@ func TestCtlServerProtocol(t *testing.T) {
 		t.Fatalf("expected socket to be removed after Close, stat err=%v", err)
 	}
 }
+
+func TestCtlServerSocketPermissions(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "perm.sock")
+	srv, err := startCtlServer(sock, false, &fakeCtlTarget{})
+	if err != nil {
+		t.Fatalf("startCtlServer: %v", err)
+	}
+	defer srv.Close()
+
+	st, err := os.Stat(sock)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if got := st.Mode().Perm(); got != 0o600 {
+		t.Fatalf("socket mode = %04o, want 0600", got)
+	}
+}
+
+func TestCtlGalleryTilesAndAnnotations(t *testing.T) {
+	dir := t.TempDir()
+	sockDir, err := os.MkdirTemp("/tmp", "sp-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "g.sock")
+	persistPath := filepath.Join(dir, "swiftpreview-annotations.json")
+	pngPath := filepath.Join(dir, "tile.png")
+	writeGalleryTestPNG(t, pngPath, 240, 180)
+
+	gw := newGalleryWindow(true, persistPath)
+	srv, err := startCtlServer(sock, false, gw)
+	if err != nil {
+		t.Fatalf("startCtlServer: %v", err)
+	}
+	defer srv.Close()
+
+	// tile_upsert
+	resp, err := ctlTileUpsert(sock, GalleryTile{
+		TileID:           "agent-weather",
+		AgentID:          "weather-author",
+		Component:        "Apple Weather 7-Day",
+		File:             "Weather.swift",
+		PNGPath:          pngPath,
+		CompileMS:        350,
+		RenderMS:         22,
+		AssertionsPassed: 3,
+	})
+	if err != nil {
+		t.Fatalf("ctlTileUpsert: %v", err)
+	}
+	if !resp.OK || len(resp.Tiles) != 1 || resp.Tiles[0].TileID != "agent-weather" {
+		t.Fatalf("unexpected tile_upsert response: %+v", resp)
+	}
+
+	// tiles
+	resp, err = ctlTiles(sock)
+	if err != nil {
+		t.Fatalf("ctlTiles: %v", err)
+	}
+	if !resp.OK || len(resp.Tiles) != 1 || resp.Tiles[0].Component != "Apple Weather 7-Day" {
+		t.Fatalf("unexpected tiles response: %+v", resp)
+	}
+
+	// annotate
+	resp, err = ctlAnnotate(sock, HumanAnnotation{
+		TileID: "agent-weather",
+		Rect:   [4]float64{10, 10, 40, 30},
+		Note:   "tighten legend padding",
+	})
+	if err != nil {
+		t.Fatalf("ctlAnnotate: %v", err)
+	}
+	if !resp.OK || len(resp.Annotations) != 1 {
+		t.Fatalf("unexpected annotate response: %+v", resp)
+	}
+	ann := resp.Annotations[0]
+	if ann.PreviewName != "Apple Weather 7-Day" || ann.Note != "tighten legend padding" {
+		t.Fatalf("unexpected annotation: %+v", ann)
+	}
+	if ann.CropPNGPath == "" {
+		t.Fatal("expected CropPNGPath to be created on annotate")
+	}
+	defer os.Remove(ann.CropPNGPath)
+	if _, err := os.Stat(ann.CropPNGPath); err != nil {
+		t.Fatalf("expected crop PNG at %s: %v", ann.CropPNGPath, err)
+	}
+
+	// annotations
+	resp, err = ctlAnnotations(sock)
+	if err != nil {
+		t.Fatalf("ctlAnnotations: %v", err)
+	}
+	if !resp.OK || len(resp.Annotations) != 1 || resp.Annotations[0].ID != ann.ID {
+		t.Fatalf("unexpected annotations response: %+v", resp)
+	}
+
+	// persisted JSON matches
+	onDisk, err := readAnnotationsFile(persistPath)
+	if err != nil {
+		t.Fatalf("readAnnotationsFile: %v", err)
+	}
+	if len(onDisk) != 1 || onDisk[0].Note != "tighten legend padding" {
+		t.Fatalf("unexpected persisted annotations: %+v", onDisk)
+	}
+
+	// clear_annotations
+	resp, err = ctlClearAnnotations(sock)
+	if err != nil {
+		t.Fatalf("ctlClearAnnotations: %v", err)
+	}
+	if !resp.OK || len(resp.Annotations) != 0 {
+		t.Fatalf("expected empty annotations after clear, got %+v", resp)
+	}
+	onDisk, err = readAnnotationsFile(persistPath)
+	if err != nil {
+		t.Fatalf("readAnnotationsFile after clear: %v", err)
+	}
+	if len(onDisk) != 0 {
+		t.Fatalf("expected empty persisted file after clear, got %+v", onDisk)
+	}
+
+	// tile_remove
+	resp, err = ctlTileRemove(sock, "agent-weather")
+	if err != nil {
+		t.Fatalf("ctlTileRemove: %v", err)
+	}
+	if !resp.OK || len(resp.Tiles) != 0 {
+		t.Fatalf("expected 0 tiles after remove, got %+v", resp)
+	}
+}

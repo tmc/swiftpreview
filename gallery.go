@@ -1,0 +1,775 @@
+//go:build darwin && arm64
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"image/png"
+	"log"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	ui "github.com/tmc/swiftui"
+)
+
+// GalleryTile represents a single live preview card pushed by an agent or
+// worker into the multi-agent gallery dashboard.
+type GalleryTile struct {
+	TileID           string    `json:"tile_id"`
+	AgentID          string    `json:"agent_id,omitempty"`
+	Component        string    `json:"component,omitempty"`
+	File             string    `json:"file,omitempty"`
+	PNGPath          string    `json:"png_path,omitempty"`
+	CompileMS        int64     `json:"compile_ms,omitempty"`
+	RenderMS         int64     `json:"render_ms,omitempty"`
+	LintWarnings     []string  `json:"lint_warnings,omitempty"`
+	AssertionsPassed int       `json:"assertions_passed,omitempty"`
+	AssertionsFailed int       `json:"assertions_failed,omitempty"`
+	ErrorSummary     string    `json:"error_summary,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+func (t GalleryTile) hasError() bool {
+	return strings.TrimSpace(t.ErrorSummary) != "" || t.AssertionsFailed > 0
+}
+
+func (t GalleryTile) hasWarning() bool {
+	return !t.hasError() && len(t.LintWarnings) > 0
+}
+
+func (t GalleryTile) displayTitle() string {
+	if s := strings.TrimSpace(t.Component); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(t.File); s != "" {
+		return filepath.Base(s)
+	}
+	return t.TileID
+}
+
+func cloneTile(t GalleryTile) GalleryTile {
+	if len(t.LintWarnings) > 0 {
+		w := make([]string, len(t.LintWarnings))
+		copy(w, t.LintWarnings)
+		t.LintWarnings = w
+	}
+	return t
+}
+
+type galleryWindow struct {
+	mu          sync.RWMutex
+	tiles       map[string]GalleryTile
+	order       []string
+	annotations *annotationStore
+
+	revision     *ui.State[int64]
+	darkMode     *ui.State[bool]
+	filter       *ui.State[string]
+	focusedTile  *ui.State[string]
+	annotateMode *ui.State[bool]
+	selRect      *ui.State[[4]float64]
+	annotateNote *ui.State[string]
+	status       *ui.State[string]
+}
+
+func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
+	return &galleryWindow{
+		tiles:        make(map[string]GalleryTile),
+		annotations:  newAnnotationStore(persistPath),
+		revision:     ui.NewState[int64](0),
+		darkMode:     ui.NewState(dark),
+		filter:       ui.NewState("all"),
+		focusedTile:  ui.NewState(""),
+		annotateMode: ui.NewState(false),
+		selRect:      ui.NewState([4]float64{}),
+		annotateNote: ui.NewState(""),
+		status:       ui.NewState(""),
+	}
+}
+
+// UpsertTile inserts or updates a tile in the gallery and triggers a UI refresh.
+func (g *galleryWindow) UpsertTile(tile GalleryTile) error {
+	tile.TileID = strings.TrimSpace(tile.TileID)
+	if tile.TileID == "" {
+		return fmt.Errorf("gallery: tile_id is required")
+	}
+	if tile.UpdatedAt.IsZero() {
+		tile.UpdatedAt = time.Now().UTC()
+	}
+
+	g.mu.Lock()
+	if _, exists := g.tiles[tile.TileID]; !exists {
+		g.order = append(g.order, tile.TileID)
+	}
+	g.tiles[tile.TileID] = cloneTile(tile)
+	g.mu.Unlock()
+
+	g.revision.Update(func(v int64) int64 { return v + 1 })
+	return nil
+}
+
+// RemoveTile deletes the tile with the given ID. It returns true if removed.
+func (g *galleryWindow) RemoveTile(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	g.mu.Lock()
+	if _, exists := g.tiles[id]; !exists {
+		g.mu.Unlock()
+		return false
+	}
+	delete(g.tiles, id)
+	for i, oid := range g.order {
+		if oid == id {
+			g.order = append(g.order[:i], g.order[i+1:]...)
+			break
+		}
+	}
+	g.mu.Unlock()
+
+	if g.focusedTile.Peek() == id {
+		g.focusedTile.Set("")
+	}
+	g.revision.Update(func(v int64) int64 { return v + 1 })
+	return true
+}
+
+// Tiles returns a snapshot of all tiles in insertion order.
+func (g *galleryWindow) Tiles() []GalleryTile {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+
+	out := make([]GalleryTile, 0, len(g.order))
+	for _, id := range g.order {
+		if t, ok := g.tiles[id]; ok {
+			out = append(out, cloneTile(t))
+		}
+	}
+	return out
+}
+
+// Tile returns a copy of the tile with the given ID, if present.
+func (g *galleryWindow) Tile(id string) (GalleryTile, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	t, ok := g.tiles[id]
+	if !ok {
+		return GalleryTile{}, false
+	}
+	return cloneTile(t), true
+}
+
+func (g *galleryWindow) tileCounts(tiles []GalleryTile) (total, passing, issues int) {
+	total = len(tiles)
+	for _, t := range tiles {
+		if t.hasError() {
+			issues++
+		} else {
+			passing++
+		}
+	}
+	return total, passing, issues
+}
+
+func (g *galleryWindow) filterTiles(tiles []GalleryTile, mode string) []GalleryTile {
+	switch mode {
+	case "passing":
+		out := make([]GalleryTile, 0, len(tiles))
+		for _, t := range tiles {
+			if !t.hasError() {
+				out = append(out, t)
+			}
+		}
+		return out
+	case "issues":
+		out := make([]GalleryTile, 0, len(tiles))
+		for _, t := range tiles {
+			if t.hasError() || t.hasWarning() {
+				out = append(out, t)
+			}
+		}
+		return out
+	default:
+		return tiles
+	}
+}
+
+func (g *galleryWindow) submitAnnotation() {
+	note := strings.TrimSpace(g.annotateNote.Peek())
+	rect := g.selRect.Peek()
+	if note == "" && rect[2] <= 0 && rect[3] <= 0 {
+		g.status.Set("Select a region or enter a note")
+		return
+	}
+
+	tileID := g.focusedTile.Peek()
+	ann := HumanAnnotation{
+		TileID: tileID,
+		Rect:   rect,
+		Note:   note,
+	}
+	if tileID != "" {
+		if tile, ok := g.Tile(tileID); ok {
+			ann.PreviewName = tile.displayTitle()
+			ann.File = tile.File
+			if tile.PNGPath != "" && rect[2] > 0 && rect[3] > 0 {
+				cropPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
+				if err := cropAnnotationPNG(tile.PNGPath, rect, 2.0, cropPath); err == nil {
+					ann.CropPNGPath = cropPath
+				}
+			}
+		}
+	}
+	if ann.PreviewName == "" {
+		ann.PreviewName = "swiftpreview gallery"
+	}
+
+	if _, err := g.annotations.Add(ann); err != nil {
+		g.status.Set(fmt.Sprintf("Annotation save failed: %v", err))
+		return
+	}
+	g.annotateNote.Set("")
+	g.status.Set("Annotation sent to agent")
+}
+
+func (g *galleryWindow) clearSelection() {
+	g.selRect.Set([4]float64{})
+	g.annotateNote.Set("")
+}
+
+// ctlTarget, ctlTileTarget, and ctlAnnotationTarget implementations.
+
+func (g *galleryWindow) ctlStatus() ctlResponse {
+	tiles := g.Tiles()
+	focused := g.focusedTile.Peek()
+	selIdx := -1
+	for i, t := range tiles {
+		if t.TileID == focused {
+			selIdx = i
+			break
+		}
+	}
+	return ctlResponse{
+		PID:           os.Getpid(),
+		SelectedIndex: selIdx,
+		SelectedName:  focused,
+		DarkMode:      g.darkMode.Peek(),
+		Tiles:         tiles,
+		Annotations:   g.annotations.List(),
+	}
+}
+
+func (g *galleryWindow) ctlSelect(arg string) (ctlResponse, error) {
+	arg = strings.TrimSpace(arg)
+	if arg == "" || strings.EqualFold(arg, "all") || strings.EqualFold(arg, "grid") {
+		g.focusedTile.Set("")
+		return g.ctlStatus(), nil
+	}
+	tiles := g.Tiles()
+	if idx, err := strconv.Atoi(arg); err == nil {
+		if idx < 0 || idx >= len(tiles) {
+			return ctlResponse{}, fmt.Errorf("tile index %d out of range", idx)
+		}
+		g.focusedTile.Set(tiles[idx].TileID)
+		return g.ctlStatus(), nil
+	}
+	for _, t := range tiles {
+		if t.TileID == arg || strings.EqualFold(t.Component, arg) {
+			g.focusedTile.Set(t.TileID)
+			return g.ctlStatus(), nil
+		}
+	}
+	return ctlResponse{}, fmt.Errorf("tile %q not found", arg)
+}
+
+func (g *galleryWindow) ctlScheme(arg string) (ctlResponse, error) {
+	var dark bool
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "dark":
+		dark = true
+	case "light":
+		dark = false
+	default:
+		return ctlResponse{}, fmt.Errorf("invalid scheme %q (must be dark or light)", arg)
+	}
+	g.darkMode.Set(dark)
+	applyAppAppearance(dark)
+	resp := g.ctlStatus()
+	resp.DarkMode = dark
+	return resp, nil
+}
+
+func (g *galleryWindow) ctlReload() (ctlResponse, error) {
+	g.revision.Update(func(v int64) int64 { return v + 1 })
+	return g.ctlStatus(), nil
+}
+
+func (g *galleryWindow) ctlScreenshot(outPath string) (ctlResponse, error) {
+	outPath = strings.TrimSpace(outPath)
+	if outPath == "" {
+		return ctlResponse{}, fmt.Errorf("screenshot requires an output PNG path")
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
+		return ctlResponse{}, fmt.Errorf("create output dir: %w", err)
+	}
+	dark := g.darkMode.Peek()
+	var renderErr error
+	if err := ui.RunOnMain(func() {
+		_, renderErr = ui.RenderHostingPNG(outPath, g.view(), ui.RenderOptions{
+			Width:  1160,
+			Height: 760,
+			Dark:   dark,
+		})
+	}); err != nil {
+		return ctlResponse{}, fmt.Errorf("dispatch screenshot: %w", err)
+	}
+	if renderErr != nil {
+		return ctlResponse{}, renderErr
+	}
+	resp := g.ctlStatus()
+	resp.PNGPath = outPath
+	return resp, nil
+}
+
+func (g *galleryWindow) ctlTileUpsert(tile GalleryTile) (ctlResponse, error) {
+	if err := g.UpsertTile(tile); err != nil {
+		return ctlResponse{}, err
+	}
+	return g.ctlStatus(), nil
+}
+
+func (g *galleryWindow) ctlTileRemove(tileID string) (ctlResponse, error) {
+	if !g.RemoveTile(tileID) {
+		return ctlResponse{}, fmt.Errorf("tile %q not found", tileID)
+	}
+	return g.ctlStatus(), nil
+}
+
+func (g *galleryWindow) ctlTiles() ctlResponse {
+	return g.ctlStatus()
+}
+
+func (g *galleryWindow) ctlAnnotations() ctlResponse {
+	resp := g.ctlStatus()
+	resp.Annotations = g.annotations.List()
+	return resp
+}
+
+func (g *galleryWindow) ctlAnnotate(ann HumanAnnotation) (ctlResponse, error) {
+	if ann.TileID != "" {
+		if tile, ok := g.Tile(ann.TileID); ok {
+			if ann.PreviewName == "" {
+				ann.PreviewName = tile.displayTitle()
+			}
+			if ann.File == "" {
+				ann.File = tile.File
+			}
+			if ann.CropPNGPath == "" && tile.PNGPath != "" && (ann.Rect[2] > 0 || ann.Rect[3] > 0) {
+				cropPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
+				if err := cropAnnotationPNG(tile.PNGPath, ann.Rect, 2.0, cropPath); err == nil {
+					ann.CropPNGPath = cropPath
+				}
+			}
+		}
+	}
+	if ann.PreviewName == "" {
+		ann.PreviewName = "swiftpreview gallery"
+	}
+	if _, err := g.annotations.Add(ann); err != nil {
+		return ctlResponse{}, err
+	}
+	return g.ctlAnnotations(), nil
+}
+
+func (g *galleryWindow) ctlClearAnnotations() (ctlResponse, error) {
+	if err := g.annotations.Clear(); err != nil {
+		return ctlResponse{}, err
+	}
+	return g.ctlAnnotations(), nil
+}
+
+// scaledImageView loads pngPath via ui.ImageFromFile and scales it to fit
+// within maxW x maxH points. If the file is missing or unreadable, it renders
+// a placeholder instead of failing view materialization.
+func scaledImageView(pngPath string, maxW, maxH float64, dark bool) ui.View {
+	placeholderBg := ui.ColorGray.Opacity(0.10)
+	if dark {
+		placeholderBg = ui.ColorWhite.Opacity(0.05)
+	}
+	if pngPath == "" {
+		return ui.VStack(
+			ui.ImageSystem("photo").Font(ui.FontTitle2).ForegroundStyleNamed("secondary"),
+			ui.Text("No preview image").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
+		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
+	}
+
+	f, err := os.Open(pngPath)
+	if err != nil {
+		return ui.VStack(
+			ui.ImageSystem("exclamationmark.triangle").Font(ui.FontTitle2).ForegroundStyle(ui.ColorOrange),
+			ui.Text("Image unavailable").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
+		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
+	}
+	cfg, cfgErr := png.DecodeConfig(f)
+	_ = f.Close()
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return ui.VStack(
+			ui.ImageSystem("photo").Font(ui.FontTitle2).ForegroundStyleNamed("secondary"),
+			ui.Text("Invalid PNG").Font(ui.FontCaption).ForegroundStyleNamed("secondary"),
+		).Spacing(6).FrameSize(maxW, maxH).BackgroundRoundedRect(placeholderBg, 8)
+	}
+
+	scale := math.Min(maxW/float64(cfg.Width), maxH/float64(cfg.Height))
+	if scale > 1.0 {
+		scale = 1.0
+	}
+	if scale <= 0 {
+		scale = 1.0
+	}
+	return ui.ImageFromFile(pngPath).
+		ScaleEffect(scale).
+		FrameSize(maxW, maxH).
+		BackgroundRoundedRect(placeholderBg, 8).
+		Clipped()
+}
+
+func (g *galleryWindow) view() ui.View {
+	_ = g.revision.Get()
+	dark := g.darkMode.Get()
+	filterMode := g.filter.Get()
+	focusedID := g.focusedTile.Get()
+	annotateOn := g.annotateMode.Get()
+	rect := g.selRect.Get()
+	statusText := g.status.Get()
+
+	allTiles := g.Tiles()
+	total, passing, issues := g.tileCounts(allTiles)
+	visibleTiles := g.filterTiles(allTiles, filterMode)
+
+	bg := ui.ColorRGB(0.95, 0.95, 0.97)
+	cardBg := ui.ColorWhite
+	cardBorder := ui.ColorGray.Opacity(0.20)
+	scheme := ui.ColorSchemeLight
+	schemeIcon := "sun.max.fill"
+	if dark {
+		bg = ui.ColorRGB(0.09, 0.09, 0.11)
+		cardBg = ui.ColorRGB(0.14, 0.14, 0.17)
+		cardBorder = ui.ColorWhite.Opacity(0.10)
+		scheme = ui.ColorSchemeDark
+		schemeIcon = "moon.fill"
+	}
+
+	summaryText := "Waiting for agent tiles…"
+	if total > 0 {
+		summaryText = fmt.Sprintf("%d active tiles · %d pass · %d err", total, passing, issues)
+	}
+
+	filterPill := func(label, key string) ui.View {
+		active := filterMode == key
+		pillBg := ui.ColorGray.Opacity(0.14)
+		if active {
+			pillBg = ui.ColorBlue.Opacity(0.24)
+		}
+		return ui.ButtonView(
+			ui.Text(label).
+				Font(ui.FontCaption).
+				FontWeight(ui.WeightMedium).
+				PaddingEdges(ui.EdgeHorizontal, 10).
+				PaddingEdges(ui.EdgeVertical, 4).
+				BackgroundRoundedRect(pillBg, 8),
+			func() { g.filter.Set(key) },
+		).ButtonStyle(ui.ButtonStylePlain)
+	}
+
+	annotateBg := ui.ColorGray.Opacity(0.14)
+	annotateFg := ui.ColorGray
+	if annotateOn {
+		annotateBg = ui.ColorBlue.Opacity(0.24)
+		annotateFg = ui.ColorBlue
+	}
+	annotateToggle := ui.ButtonView(
+		ui.HStack(
+			ui.ImageSystem("pencil.and.outline").Font(ui.FontCaption).ForegroundStyle(annotateFg),
+			ui.Text("Annotate").Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+		).Spacing(5).
+			PaddingEdges(ui.EdgeHorizontal, 9).
+			PaddingEdges(ui.EdgeVertical, 4).
+			BackgroundRoundedRect(annotateBg, 8),
+		func() {
+			animateWindowState(ui.EaseInOutAnimation(0.15), func() {
+				ui.ToggleState(g.annotateMode)
+			})
+		},
+	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle click/drag annotation mode")
+
+	toolbarItems := []ui.Viewable{
+		ui.ImageSystem("square.grid.2x2.fill").ForegroundStyle(ui.ColorBlue),
+		ui.Text("swiftpreview gallery").Font(ui.FontHeadline),
+		ui.Text(summaryText).Font(ui.FontCaption).ForegroundStyleNamed("secondary").LineLimit(1),
+		ui.Spacer(),
+	}
+	if statusText != "" {
+		toolbarItems = append(toolbarItems,
+			ui.Text(statusText).Font(ui.FontCaption).ForegroundStyle(ui.ColorGreen).LineLimit(1),
+		)
+	}
+	toolbarItems = append(toolbarItems,
+		ui.HStack(
+			filterPill("All", "all"),
+			filterPill("Passing", "passing"),
+			filterPill("Issues", "issues"),
+		).Spacing(4),
+		annotateToggle,
+		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
+			nextDark := !g.darkMode.Peek()
+			g.darkMode.Set(nextDark)
+			applyAppAppearance(nextDark)
+		}).ButtonStyle(ui.ButtonStyleBorderless).Help("Toggle Light / Dark appearance"),
+	)
+
+	toolbar := ui.HStack(toolbarItems...).
+		Spacing(10).
+		PaddingEdges(ui.EdgeHorizontal, 16).
+		PaddingEdges(ui.EdgeVertical, 10)
+
+	var body ui.View
+	if focusedID != "" {
+		if tile, ok := g.Tile(focusedID); ok {
+			body = g.focusedTileView(tile, dark, annotateOn, rect)
+		}
+	}
+	if focusedID == "" {
+		body = g.gridView(visibleTiles, dark, cardBg, cardBorder)
+	}
+
+	return ui.VStack(
+		toolbar,
+		ui.Divider(),
+		body,
+	).Spacing(0).FillSize().BackgroundColor(bg).ColorScheme(scheme)
+}
+
+func (g *galleryWindow) gridView(tiles []GalleryTile, dark bool, cardBg, cardBorder ui.Color) ui.View {
+	if len(tiles) == 0 {
+		return ui.VStack(
+			ui.Spacer(),
+			ui.ImageSystem("square.grid.2x2").Font(ui.FontLargeTitle).ForegroundStyleNamed("secondary"),
+			ui.Text("No agent tiles yet").Font(ui.FontHeadline),
+			ui.Text("Push live previews with swiftpreview ctl tile_upsert or MCP tile_upsert.").
+				Font(ui.FontCaption).
+				ForegroundStyleNamed("secondary"),
+			ui.Spacer(),
+		).Spacing(8).FillSize()
+	}
+
+	cards := make([]ui.Viewable, 0, len(tiles))
+	for _, tile := range tiles {
+		t := tile
+		cards = append(cards, g.tileCardView(t, dark, cardBg, cardBorder))
+	}
+
+	columns := []ui.GridItem{ui.AdaptiveGridItem(310, 440)}
+	return ui.ScrollView(
+		ui.LazyVGrid(columns, 14, cards...).Padding(16),
+	).Axes(ui.AxisVertical).FillSize()
+}
+
+func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorder ui.Color) ui.View {
+	statusIcon := "checkmark.circle.fill"
+	statusColor := ui.ColorGreen
+	if t.hasError() {
+		statusIcon = "xmark.circle.fill"
+		statusColor = ui.ColorRed
+	} else if t.hasWarning() {
+		statusIcon = "exclamationmark.triangle.fill"
+		statusColor = ui.ColorOrange
+	}
+
+	agentLabel := strings.TrimSpace(t.AgentID)
+	if agentLabel == "" {
+		agentLabel = t.TileID
+	}
+
+	header := ui.HStack(
+		ui.Text(agentLabel).
+			Font(ui.FontCaption2).
+			FontWeight(ui.WeightSemibold).
+			ForegroundStyle(ui.ColorBlue).
+			PaddingEdges(ui.EdgeHorizontal, 7).
+			PaddingEdges(ui.EdgeVertical, 2).
+			BackgroundRoundedRect(ui.ColorBlue.Opacity(0.14), 6).
+			LineLimit(1),
+		ui.Text(t.displayTitle()).
+			Font(ui.FontSubheadline).
+			FontWeight(ui.WeightSemibold).
+			LineLimit(1),
+		ui.Spacer(),
+		ui.ImageSystem(statusIcon).Font(ui.FontSubheadline).ForegroundStyle(statusColor),
+	).Spacing(6)
+
+	thumb := scaledImageView(t.PNGPath, 290, 185, dark)
+
+	timing := fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)
+	footerItems := []ui.Viewable{
+		ui.Text(timing).Font(ui.FontCaption2).ForegroundStyleNamed("secondary").LineLimit(1),
+		ui.Spacer(),
+	}
+	if t.AssertionsPassed > 0 || t.AssertionsFailed > 0 {
+		assertColor := ui.ColorGreen
+		if t.AssertionsFailed > 0 {
+			assertColor = ui.ColorRed
+		}
+		footerItems = append(footerItems,
+			ui.Text(fmt.Sprintf("%d✓ %d✗", t.AssertionsPassed, t.AssertionsFailed)).
+				Font(ui.FontCaption2).
+				FontWeight(ui.WeightMedium).
+				ForegroundStyle(assertColor).
+				PaddingEdges(ui.EdgeHorizontal, 6).
+				PaddingEdges(ui.EdgeVertical, 2).
+				BackgroundRoundedRect(assertColor.Opacity(0.14), 5),
+		)
+	}
+	if len(t.LintWarnings) > 0 {
+		footerItems = append(footerItems,
+			ui.Text(fmt.Sprintf("%d warn", len(t.LintWarnings))).
+				Font(ui.FontCaption2).
+				FontWeight(ui.WeightMedium).
+				ForegroundStyle(ui.ColorOrange).
+				PaddingEdges(ui.EdgeHorizontal, 6).
+				PaddingEdges(ui.EdgeVertical, 2).
+				BackgroundRoundedRect(ui.ColorOrange.Opacity(0.14), 5),
+		)
+	}
+
+	cardRows := []ui.Viewable{
+		header,
+		thumb,
+		ui.HStack(footerItems...).Spacing(6),
+	}
+	if t.ErrorSummary != "" {
+		cardRows = append(cardRows,
+			ui.Text(t.ErrorSummary).
+				Font(ui.FontCaption2).
+				ForegroundStyle(ui.ColorRed).
+				LineLimit(2),
+		)
+	}
+
+	card := ui.VStack(cardRows...).
+		Alignment(ui.HorizontalLeading).
+		Spacing(10).
+		Padding(12).
+		FillWidth().
+		BackgroundRoundedRect(cardBg, 12).
+		Overlay(ui.RoundedRectangle(12).Stroke(cardBorder, 1).AllowsHitTesting(false))
+
+	return ui.ButtonView(card, func() {
+		g.focusedTile.Set(t.TileID)
+		g.annotateMode.Set(true)
+		g.selRect.Set([4]float64{})
+	}).ButtonStyle(ui.ButtonStylePlain)
+}
+
+func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, rect [4]float64) ui.View {
+	agentLabel := strings.TrimSpace(t.AgentID)
+	if agentLabel == "" {
+		agentLabel = t.TileID
+	}
+
+	subHeader := ui.HStack(
+		ui.ButtonView(
+			ui.HStack(
+				ui.ImageSystem("chevron.left").Font(ui.FontCaption),
+				ui.Text("Back to Gallery").Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+			).Spacing(4),
+			func() {
+				g.focusedTile.Set("")
+				g.selRect.Set([4]float64{})
+			},
+		).ButtonStyle(ui.ButtonStyleBordered),
+		ui.Text(agentLabel).
+			Font(ui.FontCaption).
+			FontWeight(ui.WeightSemibold).
+			ForegroundStyle(ui.ColorBlue).
+			PaddingEdges(ui.EdgeHorizontal, 8).
+			PaddingEdges(ui.EdgeVertical, 3).
+			BackgroundRoundedRect(ui.ColorBlue.Opacity(0.14), 6),
+		ui.Text(t.displayTitle()).Font(ui.FontHeadline).LineLimit(1),
+		ui.Text(t.File).Font(ui.FontCaption).ForegroundStyleNamed("secondary").LineLimit(1),
+		ui.Spacer(),
+		ui.Text(fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)).
+			Font(ui.FontCaption).
+			ForegroundStyleNamed("secondary"),
+	).Spacing(10).PaddingEdges(ui.EdgeHorizontal, 16).PaddingEdges(ui.EdgeVertical, 8)
+
+	stage := ui.GeometryReader(func(geo ui.GeometryProxy) ui.Viewable {
+		sz := geo.Size()
+		imgW := math.Max(200, sz.Width-48)
+		imgH := math.Max(180, sz.Height-96)
+		return ui.VStack(
+			ui.Spacer(),
+			scaledImageView(t.PNGPath, imgW, imgH, dark),
+			ui.Spacer(),
+		).FillSize()
+	}).FillSize()
+
+	overlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
+		g.selRect.Set(r)
+	})
+	bar := buildAnnotationBar(annotateOn, dark, rect, g.annotateNote, g.submitAnnotation, g.clearSelection)
+
+	stage = stage.
+		OverlayAligned(overlay, ui.AlignTopLeading).
+		OverlayAligned(bar, ui.AlignBottom)
+
+	return ui.VStack(
+		subHeader,
+		ui.Divider(),
+		stage,
+	).Spacing(0).FillSize()
+}
+
+// runGallery launches the native macOS multi-agent swarm gallery window and
+// starts the ctl Unix socket server so agents can stream live tile updates.
+func runGallery(args []string) error {
+	fs := flag.NewFlagSet("gallery", flag.ContinueOnError)
+	schemeName := fs.String("scheme", "dark", "initial color scheme: dark or light")
+	ctlSocket := fs.String("ctl-socket", "", "Unix socket path for swiftpreview ctl IPC")
+	title := fs.String("title", "swiftpreview gallery", "gallery window title")
+	width := fs.Float64("width", 1160, "initial window width in points")
+	height := fs.Float64("height", 760, "initial window height in points")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	dark := strings.ToLower(strings.TrimSpace(*schemeName)) != "light"
+	var runErr error
+	ui.Main(func() {
+		applyAppAppearance(dark)
+		win := newGalleryWindow(dark, "")
+		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
+			log.Printf("swiftpreview gallery ctl server: %v", err)
+		} else {
+			defer ctlSrv.Close()
+		}
+
+		runErr = ui.Run(ui.App{
+			StandardMenus: true,
+			Windows: []ui.WindowConfig{{
+				ID:     "swiftpreview-gallery",
+				Title:  *title,
+				Width:  *width,
+				Height: *height,
+				Render: func() ui.Viewable { return win.view() },
+			}},
+		})
+	})
+	return runErr
+}
