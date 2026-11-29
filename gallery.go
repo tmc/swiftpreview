@@ -11,11 +11,13 @@ import (
 	"log"
 	"math"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	ui "github.com/tmc/swiftui"
@@ -1470,11 +1472,24 @@ func runGallery(args []string) error {
 	ui.Main(func() {
 		applyAppAppearance(dark)
 		win := newGalleryWindow(dark, "")
-		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
+		var ctlSrv *ctlServer
+		if s, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview gallery ctl server: %v", err)
 		} else {
+			ctlSrv = s
 			defer ctlSrv.Close()
 		}
+
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		defer signal.Stop(sigCh)
+		go func() {
+			<-sigCh
+			if ctlSrv != nil {
+				_ = ctlSrv.Close()
+			}
+			os.Exit(0)
+		}()
 
 		stopExpiry := make(chan struct{})
 		defer close(stopExpiry)

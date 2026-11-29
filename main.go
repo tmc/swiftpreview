@@ -260,9 +260,11 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 	ui.Main(func() {
 		applyAppAppearance(dark)
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
-		if ctlSrv, err := startCtlServer(ctlSocket, ctlSocket == "", win); err != nil {
+		var ctlSrv *ctlServer
+		if s, err := startCtlServer(ctlSocket, ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview ctl server: %v", err)
 		} else {
+			ctlSrv = s
 			defer ctlSrv.Close()
 		}
 		if len(initialFiles) > 0 {
@@ -293,6 +295,10 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 				log.Printf("swiftpreview mcp: %v", err)
 			}
 			cancel()
+			if ctlSrv != nil {
+				_ = ctlSrv.Close()
+			}
+			os.Exit(0)
 		}()
 
 		if err := ui.Run(ui.App{

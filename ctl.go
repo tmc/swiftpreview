@@ -455,12 +455,18 @@ func ctlTiles(socketPath string) (ctlResponse, error) {
 }
 
 func ctlAnnotations(socketPath string) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "annotations",
 	})
 }
 
 func ctlAnnotate(socketPath string, ann HumanAnnotation) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command:    "annotate",
 		Annotation: &ann,
@@ -468,6 +474,9 @@ func ctlAnnotate(socketPath string, ann HumanAnnotation) (ctlResponse, error) {
 }
 
 func ctlClearAnnotations(socketPath string) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = defaultGallerySocket()
+	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "clear_annotations",
 	})
