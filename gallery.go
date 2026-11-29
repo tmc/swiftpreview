@@ -140,6 +140,7 @@ type galleryWindow struct {
 	cursorTTL   time.Duration
 	annotations *annotationStore
 	lastImgRect [4]float64
+	refreshCh   chan struct{}
 
 	revision     *ui.State[int64]
 	darkMode     *ui.State[bool]
@@ -167,6 +168,26 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		selRect:      ui.NewState([4]float64{}),
 		annotateNote: ui.NewState(""),
 		status:       ui.NewState(""),
+	}
+}
+
+func (g *galleryWindow) enableAsyncRefresh() {
+	g.refreshCh = make(chan struct{}, 1)
+	go func() {
+		for range g.refreshCh {
+			g.revision.Update(func(v int64) int64 { return v + 1 })
+		}
+	}()
+}
+
+func (g *galleryWindow) notifyRefresh() {
+	if g.refreshCh == nil {
+		g.revision.Update(func(v int64) int64 { return v + 1 })
+		return
+	}
+	select {
+	case g.refreshCh <- struct{}{}:
+	default:
 	}
 }
 
@@ -203,7 +224,7 @@ func (g *galleryWindow) UpdateCursor(c GhostCursor) error {
 	g.cursors[c.AgentID] = c
 	g.mu.Unlock()
 
-	g.revision.Update(func(v int64) int64 { return v + 1 })
+	g.notifyRefresh()
 	return nil
 }
 
@@ -281,7 +302,7 @@ func (g *galleryWindow) UpsertTile(tile GalleryTile) error {
 	g.tiles[tile.TileID] = cloneTile(tile)
 	g.mu.Unlock()
 
-	g.revision.Update(func(v int64) int64 { return v + 1 })
+	g.notifyRefresh()
 	return nil
 }
 
@@ -701,9 +722,33 @@ func buildGhostCursorsOverlay(cursors []GhostCursor, boxW, boxH float64, imgRect
 		AllowsHitTesting(false)
 }
 
+type pngSizeCacheEntry struct {
+	modTime time.Time
+	size    int64
+	ptW     float64
+	ptH     float64
+}
+
+var (
+	pngSizeCacheMu sync.RWMutex
+	pngSizeCache   = make(map[string]pngSizeCacheEntry)
+)
+
 // pngPointSize reads a PNG's IHDR dimensions and optional pHYs DPI chunk to
-// match NSImage's intrinsic point size on macOS (72 pt/in).
+// match NSImage's intrinsic point size on macOS (72 pt/in), caching by
+// (path, mtime, size) so SwiftUI redraws avoid repeated disk reads.
 func pngPointSize(pngPath string) (ptW, ptH float64, ok bool) {
+	fi, err := os.Stat(pngPath)
+	if err != nil {
+		return 0, 0, false
+	}
+	pngSizeCacheMu.RLock()
+	if ent, hit := pngSizeCache[pngPath]; hit && ent.modTime.Equal(fi.ModTime()) && ent.size == fi.Size() {
+		pngSizeCacheMu.RUnlock()
+		return ent.ptW, ent.ptH, true
+	}
+	pngSizeCacheMu.RUnlock()
+
 	data, err := os.ReadFile(pngPath)
 	if err != nil || len(data) < 33 {
 		return 0, 0, false
@@ -748,7 +793,17 @@ func pngPointSize(pngPath string) (ptW, ptH float64, ok bool) {
 		}
 		off = next
 	}
-	return float64(cfg.Width) / scaleX, float64(cfg.Height) / scaleY, true
+	ptW = float64(cfg.Width) / scaleX
+	ptH = float64(cfg.Height) / scaleY
+	pngSizeCacheMu.Lock()
+	pngSizeCache[pngPath] = pngSizeCacheEntry{
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+		ptW:     ptW,
+		ptH:     ptH,
+	}
+	pngSizeCacheMu.Unlock()
+	return ptW, ptH, true
 }
 
 // scaledImageViewWithRect loads pngPath via ui.ImageFromFile and aspect-fits it
@@ -1472,6 +1527,7 @@ func runGallery(args []string) error {
 	ui.Main(func() {
 		applyAppAppearance(dark)
 		win := newGalleryWindow(dark, "")
+		win.enableAsyncRefresh()
 		var ctlSrv *ctlServer
 		if s, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview gallery ctl server: %v", err)
@@ -1502,7 +1558,7 @@ func runGallery(args []string) error {
 					return
 				case now := <-ticker.C:
 					if win.pruneExpiredCursors(now.UTC()) > 0 {
-						win.revision.Update(func(v int64) int64 { return v + 1 })
+						win.notifyRefresh()
 					}
 				}
 			}

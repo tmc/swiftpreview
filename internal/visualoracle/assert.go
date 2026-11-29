@@ -19,10 +19,12 @@ type AssertionResult struct {
 //
 // Supported assertions:
 //   - "not_blank"
+//   - "has_marks"
 //   - "no_placeholders"
 //   - "no_overlaps"
 //   - "no_clipping"
 //   - "changed_from_prev"
+//   - "colored_pixels >= <N>" (and >, <=, <)
 //   - "contrast >= <N>" (and >, <=, <)
 //   - "text '<substr>' visible"
 //   - "role '<role>' exists"
@@ -53,6 +55,17 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 			Expression: expr,
 			Passed:     false,
 			Reason:     fmt.Sprintf("frame is blank (%d colored pixels)", audit.ColoredPixels),
+		}
+
+	case "has_marks":
+		const minMarkPixels = 120
+		if !audit.Blank && audit.ColoredPixels >= minMarkPixels {
+			return AssertionResult{Expression: expr, Passed: true}
+		}
+		return AssertionResult{
+			Expression: expr,
+			Passed:     false,
+			Reason:     fmt.Sprintf("no colored marks detected (%d colored pixels < %d; possible empty Chart3D/RealityKit plot)", audit.ColoredPixels, minMarkPixels),
 		}
 
 	case "no_placeholders":
@@ -157,6 +170,15 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 	// Numeric metric comparisons: "<metric> <op> <value>"
 	if metric, op, val, ok := parseMetricComparison(lower); ok {
 		switch metric {
+		case "colored_pixels":
+			if compareFloat(float64(audit.ColoredPixels), op, val) {
+				return AssertionResult{Expression: expr, Passed: true}
+			}
+			return AssertionResult{
+				Expression: expr,
+				Passed:     false,
+				Reason:     fmt.Sprintf("colored_pixels %d fails %s %.0f", audit.ColoredPixels, op, val),
+			}
 		case "contrast":
 			for _, iss := range audit.Issues {
 				if iss.Code != "low_contrast" {
