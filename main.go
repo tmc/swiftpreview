@@ -1076,25 +1076,55 @@ func runCtl(args []string) error {
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {
-		return fmt.Errorf("ctl: command required (select, scheme, reload, screenshot, status)")
+		return fmt.Errorf("ctl: command required (select, scheme, reload, screenshot, status, tiles, tile-upsert, tile-remove, cursor, cursors, annotations, clear-annotations)")
 	}
 	cmd := strings.ToLower(strings.TrimSpace(rest[0]))
 	arg := strings.TrimSpace(strings.Join(rest[1:], " "))
 
+	var resp ctlResponse
+	var err error
 	switch cmd {
 	case "status", "reload":
 		if arg != "" {
 			return fmt.Errorf("ctl %s: unexpected argument %q", cmd, arg)
 		}
+		resp, err = sendCtlRequest(*socketPath, ctlRequest{Command: cmd})
 	case "select", "scheme", "screenshot":
 		if arg == "" {
 			return fmt.Errorf("ctl %s: argument required", cmd)
 		}
+		resp, err = sendCtlRequest(*socketPath, ctlRequest{Command: cmd, Arg: arg})
+	case "tiles":
+		resp, err = ctlTiles(*socketPath)
+	case "tile-upsert", "tile_upsert":
+		if arg == "" {
+			return fmt.Errorf("ctl %s: JSON GalleryTile argument required", cmd)
+		}
+		var tile GalleryTile
+		if err := json.Unmarshal([]byte(arg), &tile); err != nil {
+			return fmt.Errorf("ctl %s: decode tile JSON: %w", cmd, err)
+		}
+		resp, err = ctlTileUpsert(*socketPath, tile)
+	case "tile-remove", "tile_remove":
+		if arg == "" {
+			return fmt.Errorf("ctl %s: tile_id required", cmd)
+		}
+		resp, err = ctlTileRemove(*socketPath, arg)
+	case "cursor", "cursor_update":
+		c, pErr := parseCtlCursorArgs(rest[1:])
+		if pErr != nil {
+			return pErr
+		}
+		resp, err = ctlCursorUpdate(*socketPath, c)
+	case "cursors":
+		resp, err = ctlCursors(*socketPath)
+	case "annotations":
+		resp, err = ctlAnnotations(*socketPath)
+	case "clear-annotations", "clear_annotations":
+		resp, err = ctlClearAnnotations(*socketPath)
 	default:
-		return fmt.Errorf("ctl: unknown command %q (valid: select, scheme, reload, screenshot, status)", rest[0])
+		return fmt.Errorf("ctl: unknown command %q (valid: select, scheme, reload, screenshot, status, tiles, tile-upsert, tile-remove, cursor, cursors, annotations, clear-annotations)", rest[0])
 	}
-
-	resp, err := sendCtlRequest(*socketPath, ctlRequest{Command: cmd, Arg: arg})
 	if err != nil {
 		return err
 	}

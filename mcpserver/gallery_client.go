@@ -44,6 +44,10 @@ func (st *state) gallerySocketPath(explicitTile string) string {
 		return s
 	}
 	if strings.TrimSpace(explicitTile) != "" {
+		gallerySock := filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
+		if _, err := os.Stat(gallerySock); err == nil {
+			return gallerySock
+		}
 		return filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock")
 	}
 	return ""
