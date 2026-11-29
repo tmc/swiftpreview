@@ -189,6 +189,12 @@ func (g *galleryWindow) UpdateCursor(c GhostCursor) error {
 	}
 
 	g.mu.Lock()
+	if c.TileID != "" && len(g.tiles) > 0 {
+		if _, ok := g.tiles[c.TileID]; !ok {
+			g.mu.Unlock()
+			return fmt.Errorf("gallery: unknown tile_id %q", c.TileID)
+		}
+	}
 	if g.cursors == nil {
 		g.cursors = make(map[string]GhostCursor)
 	}
@@ -541,7 +547,7 @@ func (g *galleryWindow) ctlTileUpsert(tile GalleryTile) (ctlResponse, error) {
 	if err := g.UpsertTile(tile); err != nil {
 		return ctlResponse{}, err
 	}
-	return ctlResponse{OK: true, PID: os.Getpid()}, nil
+	return ctlResponse{OK: true, PID: os.Getpid(), DarkMode: g.darkMode.Peek()}, nil
 }
 
 func (g *galleryWindow) ctlTileRemove(tileID string) (ctlResponse, error) {
@@ -598,7 +604,7 @@ func (g *galleryWindow) ctlCursorUpdate(c GhostCursor) (ctlResponse, error) {
 	if err := g.UpdateCursor(c); err != nil {
 		return ctlResponse{}, err
 	}
-	return ctlResponse{OK: true, PID: os.Getpid()}, nil
+	return ctlResponse{OK: true, PID: os.Getpid(), DarkMode: g.darkMode.Peek()}, nil
 }
 
 func (g *galleryWindow) ctlCursors() ctlResponse {
@@ -1040,11 +1046,14 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark bool, cardBg, cardBorde
 		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, thumbW, thumbH, imgRect), ui.AlignTopLeading)
 	}
 
-	timing := fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)
-	footerItems := []ui.Viewable{
-		ui.Text(timing).Font(ui.FontCaption2).ForegroundStyleNamed("secondary").LineLimit(1),
-		ui.Spacer(),
+	var footerItems []ui.Viewable
+	if t.CompileMS > 0 || t.RenderMS > 0 {
+		timing := fmt.Sprintf("%dms compile · %dms render", t.CompileMS, t.RenderMS)
+		footerItems = append(footerItems,
+			ui.Text(timing).Font(ui.FontCaption2).ForegroundStyleNamed("secondary").LineLimit(1),
+		)
 	}
+	footerItems = append(footerItems, ui.Spacer())
 	if t.AssertionsPassed > 0 || t.AssertionsFailed > 0 {
 		assertColor := ui.ColorGreen
 		if t.AssertionsFailed > 0 {
