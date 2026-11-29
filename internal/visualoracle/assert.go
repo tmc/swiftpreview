@@ -179,6 +179,15 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 				Passed:     false,
 				Reason:     fmt.Sprintf("colored_pixels %d fails %s %.0f", audit.ColoredPixels, op, val),
 			}
+		case "content_coverage":
+			if compareFloat(audit.ContentCoveragePct, op, val) {
+				return AssertionResult{Expression: expr, Passed: true}
+			}
+			return AssertionResult{
+				Expression: expr,
+				Passed:     false,
+				Reason:     fmt.Sprintf("content_coverage %.2f%% fails %s %.2f%%", audit.ContentCoveragePct, op, val),
+			}
 		case "contrast":
 			for _, iss := range audit.Issues {
 				if iss.Code != "low_contrast" {

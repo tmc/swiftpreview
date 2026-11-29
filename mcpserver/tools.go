@@ -448,7 +448,11 @@ func (st *state) renderPreviewCore(ctx context.Context, args RenderPreviewInput)
 		}
 	}
 
-	outcome, err := st.renderEntry(ctx, cb.dylibPath, outPath, idx, info.Name, entry, params)
+	renderOutPath := outPath
+	if exportFmt == "apng" && strings.EqualFold(filepath.Ext(renderOutPath), ".apng") {
+		renderOutPath = strings.TrimSuffix(renderOutPath, filepath.Ext(renderOutPath)) + ".png"
+	}
+	outcome, err := st.renderEntry(ctx, cb.dylibPath, renderOutPath, idx, info.Name, entry, params)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, nil, err
 	}
