@@ -137,12 +137,14 @@ type galleryWindow struct {
 	cursors     map[string]GhostCursor
 	cursorTTL   time.Duration
 	annotations *annotationStore
+	lastImgRect [4]float64
 
 	revision     *ui.State[int64]
 	darkMode     *ui.State[bool]
 	filter       *ui.State[string]
 	focusedTile  *ui.State[string]
 	annotateMode *ui.State[bool]
+	showSidebar  *ui.State[bool]
 	selRect      *ui.State[[4]float64]
 	annotateNote *ui.State[string]
 	status       *ui.State[string]
@@ -159,6 +161,7 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		filter:       ui.NewState("all"),
 		focusedTile:  ui.NewState(""),
 		annotateMode: ui.NewState(false),
+		showSidebar:  ui.NewState(true),
 		selRect:      ui.NewState([4]float64{}),
 		annotateNote: ui.NewState(""),
 		status:       ui.NewState(""),
@@ -383,9 +386,12 @@ func (g *galleryWindow) submitAnnotation() {
 		if tile, ok := g.Tile(tileID); ok {
 			ann.PreviewName = tile.displayTitle()
 			ann.File = tile.File
-			if tile.PNGPath != "" && rect[2] > 0 && rect[3] > 0 {
-				cropPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
-				if err := cropAnnotationPNG(tile.PNGPath, rect, 2.0, cropPath); err == nil {
+			if tile.PNGPath != "" && (rect[2] > 0 || rect[3] > 0) {
+				cropRect, cropScale := g.mapSelectionToImage(tile.PNGPath, rect)
+				ann.Rect = cropRect
+				cropDir := filepath.Dir(g.annotations.persistPath)
+				cropPath := filepath.Join(cropDir, fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
+				if err := cropAnnotationPNG(tile.PNGPath, cropRect, cropScale, cropPath); err == nil {
 					ann.CropPNGPath = cropPath
 				}
 			}
@@ -401,6 +407,34 @@ func (g *galleryWindow) submitAnnotation() {
 	}
 	g.annotateNote.Set("")
 	g.status.Set("Annotation sent to agent")
+}
+
+func (g *galleryWindow) mapSelectionToImage(pngPath string, boxRect [4]float64) ([4]float64, float64) {
+	g.mu.RLock()
+	imgRect := g.lastImgRect
+	g.mu.RUnlock()
+
+	if imgRect[2] <= 0 || imgRect[3] <= 0 {
+		return boxRect, 1.0
+	}
+	f, err := os.Open(pngPath)
+	if err != nil {
+		return boxRect, 1.0
+	}
+	cfg, cfgErr := png.DecodeConfig(f)
+	_ = f.Close()
+	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return boxRect, 1.0
+	}
+
+	// Convert box-relative marquee rect into pixel-exact PNG coordinates.
+	scaleX := float64(cfg.Width) / imgRect[2]
+	scaleY := float64(cfg.Height) / imgRect[3]
+	px := math.Max(0, (boxRect[0]-imgRect[0])*scaleX)
+	py := math.Max(0, (boxRect[1]-imgRect[1])*scaleY)
+	pw := math.Max(1, boxRect[2]*scaleX)
+	ph := math.Max(1, boxRect[3]*scaleY)
+	return [4]float64{px, py, pw, ph}, 1.0
 }
 
 func (g *galleryWindow) clearSelection() {
@@ -507,7 +541,7 @@ func (g *galleryWindow) ctlTileUpsert(tile GalleryTile) (ctlResponse, error) {
 	if err := g.UpsertTile(tile); err != nil {
 		return ctlResponse{}, err
 	}
-	return g.ctlStatus(), nil
+	return ctlResponse{OK: true, PID: os.Getpid()}, nil
 }
 
 func (g *galleryWindow) ctlTileRemove(tileID string) (ctlResponse, error) {
@@ -564,7 +598,7 @@ func (g *galleryWindow) ctlCursorUpdate(c GhostCursor) (ctlResponse, error) {
 	if err := g.UpdateCursor(c); err != nil {
 		return ctlResponse{}, err
 	}
-	return g.ctlCursors(), nil
+	return ctlResponse{OK: true, PID: os.Getpid()}, nil
 }
 
 func (g *galleryWindow) ctlCursors() ctlResponse {
@@ -757,6 +791,7 @@ func (g *galleryWindow) view() ui.View {
 	filterMode := g.filter.Get()
 	focusedID := g.focusedTile.Get()
 	annotateOn := g.annotateMode.Get()
+	sidebarOn := g.showSidebar.Get()
 	rect := g.selRect.Get()
 	statusText := g.status.Get()
 
@@ -764,6 +799,7 @@ func (g *galleryWindow) view() ui.View {
 	total, passing, issues := g.tileCounts(allTiles)
 	visibleTiles := g.filterTiles(allTiles, filterMode)
 	activeCursors := g.ActiveCursors("", time.Now().UTC())
+	annotations := g.annotations.List()
 	cursorsByTile := make(map[string][]GhostCursor, len(activeCursors))
 	for _, c := range activeCursors {
 		cursorsByTile[c.TileID] = append(cursorsByTile[c.TileID], c)
@@ -851,6 +887,25 @@ func (g *galleryWindow) view() ui.View {
 			ui.Text(statusText).Font(ui.FontCaption).ForegroundStyle(ui.ColorGreen).LineLimit(1),
 		)
 	}
+	sidebarBg := ui.ColorGray.Opacity(0.14)
+	sidebarFg := ui.ColorGray
+	if sidebarOn {
+		sidebarBg = ui.ColorBlue.Opacity(0.24)
+		sidebarFg = ui.ColorBlue
+	}
+	sidebarToggle := ui.ButtonView(
+		ui.HStack(
+			ui.ImageSystem("sidebar.right").Font(ui.FontCaption).ForegroundStyle(sidebarFg),
+			ui.Text("Agents").Font(ui.FontCaption).FontWeight(ui.WeightMedium),
+		).Spacing(5).
+			PaddingEdges(ui.EdgeHorizontal, 9).
+			PaddingEdges(ui.EdgeVertical, 4).
+			BackgroundRoundedRect(sidebarBg, 8),
+		func() {
+			ui.ToggleState(g.showSidebar)
+		},
+	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle Active Agents & Annotations sidebar")
+
 	toolbarItems = append(toolbarItems,
 		ui.HStack(
 			filterPill("All", "all"),
@@ -858,6 +913,7 @@ func (g *galleryWindow) view() ui.View {
 			filterPill("Issues", "issues"),
 		).Spacing(4),
 		annotateToggle,
+		sidebarToggle,
 		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
 			nextDark := !g.darkMode.Peek()
 			g.darkMode.Set(nextDark)
@@ -880,10 +936,20 @@ func (g *galleryWindow) view() ui.View {
 		body = g.gridView(visibleTiles, dark, cardBg, cardBorder, cursorsByTile)
 	}
 
+	var content ui.View = body
+	if sidebarOn {
+		sidebar := g.agentsSidebarView(allTiles, activeCursors, annotations, dark, cardBg, cardBorder)
+		content = ui.HStack(
+			body.FillSize(),
+			ui.Divider(),
+			sidebar,
+		).Spacing(0).FillSize()
+	}
+
 	return ui.VStack(
 		toolbar,
 		ui.Divider(),
-		body,
+		content,
 	).Spacing(0).FillSize().BackgroundColor(bg).ColorScheme(scheme)
 }
 
@@ -1072,9 +1138,16 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, re
 		imgW := math.Max(200, sz.Width-48)
 		imgH := math.Max(180, sz.Height-96)
 		imgView, imgRect := scaledImageViewWithRect(t.PNGPath, imgW, imgH, dark)
+		g.mu.Lock()
+		g.lastImgRect = imgRect
+		g.mu.Unlock()
 		if len(cursors) > 0 {
 			imgView = imgView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH, imgRect), ui.AlignTopLeading)
 		}
+		overlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
+			g.selRect.Set(r)
+		})
+		imgView = imgView.OverlayAligned(overlay, ui.AlignTopLeading)
 		return ui.VStack(
 			ui.Spacer(),
 			imgView,
@@ -1082,20 +1155,292 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, annotateOn bool, re
 		).FillSize()
 	}).FillSize()
 
-	overlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
-		g.selRect.Set(r)
-	})
 	bar := buildAnnotationBar(annotateOn, dark, rect, g.annotateNote, g.submitAnnotation, g.clearSelection)
-
-	stage = stage.
-		OverlayAligned(overlay, ui.AlignTopLeading).
-		OverlayAligned(bar, ui.AlignBottom)
+	stage = stage.OverlayAligned(bar, ui.AlignBottom)
 
 	return ui.VStack(
 		subHeader,
 		ui.Divider(),
 		stage,
 	).Spacing(0).FillSize()
+}
+
+type agentSidebarEntry struct {
+	AgentID     string
+	ColorHex    string
+	Active      bool
+	Action      string
+	Label       string
+	TileID      string
+	TileCount   int
+	LastUpdated time.Time
+}
+
+func formatRelativeAge(t time.Time, now time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	if d < 2*time.Second {
+		return "just now"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh ago", int(d.Hours()))
+}
+
+func (g *galleryWindow) agentsSidebarView(
+	allTiles []GalleryTile,
+	activeCursors []GhostCursor,
+	annotations []HumanAnnotation,
+	dark bool,
+	cardBg, cardBorder ui.Color,
+) ui.View {
+	now := time.Now().UTC()
+
+	byAgent := make(map[string]*agentSidebarEntry)
+	tileByID := make(map[string]GalleryTile, len(allTiles))
+	for _, t := range allTiles {
+		tileByID[t.TileID] = t
+		aid := strings.TrimSpace(t.AgentID)
+		if aid == "" {
+			continue
+		}
+		ent, ok := byAgent[aid]
+		if !ok {
+			ent = &agentSidebarEntry{
+				AgentID:  aid,
+				ColorHex: ghostCursorColor(aid),
+				TileID:   t.TileID,
+			}
+			byAgent[aid] = ent
+		}
+		ent.TileCount++
+		if t.UpdatedAt.After(ent.LastUpdated) {
+			ent.LastUpdated = t.UpdatedAt
+			ent.TileID = t.TileID
+		}
+	}
+	for _, c := range activeCursors {
+		ent, ok := byAgent[c.AgentID]
+		if !ok {
+			ent = &agentSidebarEntry{
+				AgentID:  c.AgentID,
+				ColorHex: c.ColorHex,
+			}
+			byAgent[c.AgentID] = ent
+		}
+		ent.Active = true
+		if c.ColorHex != "" {
+			ent.ColorHex = c.ColorHex
+		}
+		ent.Action = c.Action
+		ent.Label = c.Label
+		if c.TileID != "" {
+			ent.TileID = c.TileID
+		}
+		if c.UpdatedAt.After(ent.LastUpdated) {
+			ent.LastUpdated = c.UpdatedAt
+		}
+	}
+
+	agents := make([]agentSidebarEntry, 0, len(byAgent))
+	for _, ent := range byAgent {
+		agents = append(agents, *ent)
+	}
+	sort.Slice(agents, func(i, j int) bool {
+		if agents[i].Active != agents[j].Active {
+			return agents[i].Active
+		}
+		if !agents[i].LastUpdated.Equal(agents[j].LastUpdated) {
+			return agents[i].LastUpdated.After(agents[j].LastUpdated)
+		}
+		return agents[i].AgentID < agents[j].AgentID
+	})
+
+	sidebarBg := ui.ColorRGB(0.97, 0.97, 0.98)
+	if dark {
+		sidebarBg = ui.ColorRGB(0.11, 0.11, 0.14)
+	}
+
+	sections := []ui.Viewable{
+		ui.HStack(
+			ui.ImageSystem("person.2.fill").Font(ui.FontCaption).ForegroundStyle(ui.ColorBlue),
+			ui.Text("ACTIVE AGENTS").Font(ui.FontCaption2).FontWeight(ui.WeightSemibold).ForegroundStyleNamed("secondary"),
+			ui.Spacer(),
+			ui.Text(fmt.Sprintf("%d", len(agents))).Font(ui.FontCaption2).ForegroundStyleNamed("secondary"),
+		).Spacing(6),
+	}
+
+	if len(agents) == 0 {
+		sections = append(sections,
+			ui.Text("No agents connected yet.\nPush tiles or cursors with swiftpreview ctl.").
+				Font(ui.FontCaption2).
+				ForegroundStyleNamed("secondary"),
+		)
+	} else {
+		for _, a := range agents {
+			agent := a
+			accent := parseHexColor(agent.ColorHex)
+			dotColor := ui.ColorGray.Opacity(0.55)
+			statusBadge := "idle"
+			if agent.Active {
+				dotColor = accent
+				if agent.Action != "" {
+					statusBadge = agent.Action
+				} else {
+					statusBadge = "working"
+				}
+			}
+			age := formatRelativeAge(agent.LastUpdated, now)
+
+			metaParts := []string{}
+			if agent.TileID != "" {
+				if tile, ok := tileByID[agent.TileID]; ok {
+					metaParts = append(metaParts, tile.displayTitle())
+				} else {
+					metaParts = append(metaParts, agent.TileID)
+				}
+			}
+			if agent.TileCount > 0 {
+				if agent.TileCount == 1 {
+					metaParts = append(metaParts, "1 tile")
+				} else {
+					metaParts = append(metaParts, fmt.Sprintf("%d tiles", agent.TileCount))
+				}
+			}
+			if age != "" {
+				metaParts = append(metaParts, age)
+			}
+
+			rowItems := []ui.Viewable{
+				ui.HStack(
+					ui.Circle().ForegroundStyle(dotColor).FrameSize(8, 8),
+					ui.Text(agent.AgentID).Font(ui.FontCaption).FontWeight(ui.WeightSemibold).LineLimit(1),
+					ui.Spacer(),
+					ui.Text(statusBadge).
+						Font(ui.FontCaption2).
+						FontWeight(ui.WeightMedium).
+						ForegroundStyle(dotColor).
+						PaddingEdges(ui.EdgeHorizontal, 6).
+						PaddingEdges(ui.EdgeVertical, 2).
+						BackgroundRoundedRect(dotColor.Opacity(0.15), 5).
+						LineLimit(1),
+				).Spacing(6),
+			}
+			if agent.Label != "" {
+				rowItems = append(rowItems,
+					ui.Text(agent.Label).Font(ui.FontCaption2).LineLimit(2),
+				)
+			}
+			if len(metaParts) > 0 {
+				rowItems = append(rowItems,
+					ui.Text(strings.Join(metaParts, " · ")).
+						Font(ui.FontCaption2).
+						ForegroundStyleNamed("secondary").
+						LineLimit(1),
+				)
+			}
+
+			row := ui.VStack(rowItems...).
+				Alignment(ui.HorizontalLeading).
+				Spacing(4).
+				Padding(9).
+				FillWidth().
+				BackgroundRoundedRect(cardBg, 9).
+				Overlay(ui.RoundedRectangle(9).Stroke(cardBorder, 1).AllowsHitTesting(false))
+
+			if agent.TileID != "" {
+				targetTile := agent.TileID
+				row = ui.ButtonView(row, func() {
+					g.focusedTile.Set(targetTile)
+					g.selRect.Set([4]float64{})
+				}).ButtonStyle(ui.ButtonStylePlain)
+			}
+			sections = append(sections, row)
+		}
+	}
+
+	sections = append(sections,
+		ui.Divider(),
+		ui.HStack(
+			ui.ImageSystem("bubble.left.and.text.bubble.right.fill").Font(ui.FontCaption).ForegroundStyle(ui.ColorOrange),
+			ui.Text("ANNOTATIONS").Font(ui.FontCaption2).FontWeight(ui.WeightSemibold).ForegroundStyleNamed("secondary"),
+			ui.Spacer(),
+			ui.Text(fmt.Sprintf("%d", len(annotations))).Font(ui.FontCaption2).ForegroundStyleNamed("secondary"),
+		).Spacing(6),
+	)
+
+	if len(annotations) == 0 {
+		sections = append(sections,
+			ui.Text("Select a tile and drag a marquee to send feedback to agents.").
+				Font(ui.FontCaption2).
+				ForegroundStyleNamed("secondary"),
+		)
+	} else {
+		// Show newest annotations first.
+		for i := len(annotations) - 1; i >= 0; i-- {
+			ann := annotations[i]
+			statusLabel := "Pending"
+			statusCol := ui.ColorOrange
+			if tile, ok := tileByID[ann.TileID]; ok && tile.UpdatedAt.After(ann.CreatedAt) {
+				statusLabel = "Updated"
+				statusCol = ui.ColorGreen
+			}
+			noteText := strings.TrimSpace(ann.Note)
+			if noteText == "" {
+				noteText = "(region selected)"
+			}
+			annCard := ui.VStack(
+				ui.HStack(
+					ui.Text(ann.PreviewName).Font(ui.FontCaption2).FontWeight(ui.WeightSemibold).LineLimit(1),
+					ui.Spacer(),
+					ui.Text(statusLabel).
+						Font(ui.FontCaption2).
+						FontWeight(ui.WeightMedium).
+						ForegroundStyle(statusCol).
+						PaddingEdges(ui.EdgeHorizontal, 6).
+						PaddingEdges(ui.EdgeVertical, 1).
+						BackgroundRoundedRect(statusCol.Opacity(0.15), 5),
+				).Spacing(4),
+				ui.Text(noteText).Font(ui.FontCaption).LineLimit(3),
+				ui.Text(formatRelativeAge(ann.CreatedAt, now)).
+					Font(ui.FontCaption2).
+					ForegroundStyleNamed("secondary"),
+			).Alignment(ui.HorizontalLeading).
+				Spacing(4).
+				Padding(9).
+				FillWidth().
+				BackgroundRoundedRect(cardBg, 9).
+				Overlay(ui.RoundedRectangle(9).Stroke(cardBorder, 1).AllowsHitTesting(false))
+
+			if ann.TileID != "" {
+				targetTile := ann.TileID
+				annCard = ui.ButtonView(annCard, func() {
+					g.focusedTile.Set(targetTile)
+					g.annotateMode.Set(true)
+				}).ButtonStyle(ui.ButtonStylePlain)
+			}
+			sections = append(sections, annCard)
+		}
+	}
+
+	return ui.ScrollView(
+		ui.VStack(sections...).
+			Alignment(ui.HorizontalLeading).
+			Spacing(10).
+			Padding(12).
+			FillWidth(),
+	).Axes(ui.AxisVertical).
+		FrameWidth(270).
+		BackgroundColor(sidebarBg)
 }
 
 // runGallery launches the native macOS multi-agent swarm gallery window and
