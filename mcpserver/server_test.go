@@ -119,6 +119,7 @@ func TestServerDiscoveryAndSkills(t *testing.T) {
 		"render_preview",
 		"render_all_previews",
 		"edit_and_render",
+		"compare_preview",
 		"show_preview",
 		"run_code_snippet",
 	}

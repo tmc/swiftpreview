@@ -26,12 +26,14 @@ import (
 const serverInstructions = `swiftpreview compiles, renders, and live-hosts unmodified SwiftUI #Preview files directly on macOS without Xcode.
 
 Recommended workflow:
-1. Read the baked-in skills first (via MCP prompts, skill://<name>/SKILL.md resources (MCP Skills extension), or list_skills / get_skill tools) for preview rules, Swift conventions, and Swift Charts design guidance.
-2. Use edit_and_render to apply an edit, compile, and receive an inline PNG preview in a single round-trip (pass show_window: true when running with -window to also hot-reload the live interactive window with @State preserved). On compile failure, full swiftc diagnostics are returned immediately so you can fix and retry.
-3. Use show_preview to display or switch previews in the live interactive macOS window without saving a PNG.
-4. Use render_all_previews to snapshot every #Preview block in a file set at once.
-5. Use list_previews and render_preview to inspect and render individual #Preview blocks (with optional include_accessibility_tree, include_view_hierarchy, accessibility_mode, and frames animation captures).
-6. Use run_code_snippet to compile and execute standalone Swift snippets without Xcode.`
+1. Read the baked-in skills first (via MCP prompts, skill://<name>/SKILL.md resources (MCP Skills extension), or list_skills / get_skill tools) for preview rules, visual QA, gallery annotations, Swift conventions, and Swift Charts design guidance.
+2. Use edit_and_render to apply an edit (or virtual_files overlay), compile, and receive an inline PNG/PDF/APNG preview in a single round-trip (pass rollback_on_error: true to auto-restore on failure, audit: true for WCAG/HIG checks, assert: [...] for declarative assertions, variants: ["light","dark","large"] for contact sheets, image_policy: "on_fail" to save vision tokens).
+3. Use compare_preview to diff a rendered preview or candidate PNG against a reference_png with ΔE2000, SSIM, hotspots, assertions, and diff heatmap.
+4. Use show_preview to display or switch previews in the live interactive macOS window without saving a PNG.
+5. Use render_all_previews to snapshot every #Preview block in a file set at once.
+6. Use list_previews and render_preview to inspect and render individual #Preview blocks (supporting frames, actions reels, profile_graph, spatial_graph, gallery_tile, include_annotations, and opt-in backend: "xcode").
+7. Read preview://live/human-selection to inspect the latest human click/marquee annotation, HitNode, and 2x crop from swiftpreview gallery or live window.
+8. Use run_code_snippet to compile and execute standalone Swift snippets without Xcode.`
 
 // Options configures an MCP server created by [NewServer].
 type Options struct {
@@ -63,12 +65,24 @@ type Options struct {
 	// ax_window_raise, and others); without it those tools return errors.
 	MainThread func(fn func()) error
 	// RenderWorkerExe, when non-empty, is the path to the swiftpreview binary
-	// used to execute compilation, dylib discovery, and PNG renders in isolated
-	// child processes (`<exe> _compile-list ...` and `<exe> _render-dylib ...`).
+	// used to execute renders in a persistent crash-isolated child process
+	// (`<exe> _worker`, falling back to `_render-dylib` for older binaries).
 	// Isolating worker calls protects the MCP server from Swift runtime traps
 	// during dlopen, static initialization, or rendering so crashes return tool
 	// errors instead of killing the server.
 	RenderWorkerExe string
+	// AnnotationsPath overrides the path to swiftpreview-annotations.json read
+	// by the preview://live/human-selection resource and include_annotations.
+	AnnotationsPath string
+	// GallerySocket overrides the Unix socket path used for gallery_tile
+	// auto-publishing (defaults to SWIFTPREVIEW_GALLERY when set).
+	GallerySocket string
+	// XcodeSkills enables lazy discovery of exported Xcode 27.3 skills via
+	// `xcrun mcpbridge run-agent skills export`.
+	XcodeSkills bool
+	// XcodeSkillsDir optionally points to a pre-exported Xcode skills directory
+	// (primarily for testing without invoking xcrun).
+	XcodeSkillsDir string
 }
 
 // MainDispatcher serializes callbacks onto a dedicated main-thread loop
@@ -149,6 +163,12 @@ type state struct {
 	opts    Options
 	mu      sync.Mutex
 	bundles map[string]*cachedBundle
+	worker  *persistentWorker
+}
+
+type bundleCompileOpts struct {
+	VirtualFiles map[string]string
+	AutoSPM      bool
 }
 
 // NewServer constructs a configured MCP server with preview tools and all
@@ -161,6 +181,9 @@ func NewServer(opts Options) *mcp.Server {
 	}
 	if opts.Version == "" {
 		opts.Version = "0.1.0"
+	}
+	if opts.XcodeSkills {
+		EnableXcodeSkills(opts.XcodeSkillsDir)
 	}
 
 	caps := &mcp.ServerCapabilities{
@@ -185,10 +208,15 @@ func NewServer(opts Options) *mcp.Server {
 		opts:    opts,
 		bundles: make(map[string]*cachedBundle),
 	}
+	if opts.RenderWorkerExe != "" {
+		st.worker = newPersistentWorker(opts.RenderWorkerExe)
+	}
 
 	st.registerSkills(s)
 	st.registerPreviewTools(s)
+	st.registerCompareTool(s)
 	st.registerSnippetTool(s)
+	st.registerAnnotationResource(s)
 	if opts.AXTools {
 		// axTools is a fixed list of known tools (see TestAXTools), so
 		// this fails only on a programming mistake. Serve the preview
@@ -247,6 +275,10 @@ func (st *state) deferAXTools(next mcp.MethodHandler) mcp.MethodHandler {
 }
 
 func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProcess bool) (res *compiledBundle, compileMS int64, cached bool, err error) {
+	return st.resolveBundleWithOptions(files, depFiles, jobs, needsInProcess, bundleCompileOpts{AutoSPM: true})
+}
+
+func (st *state) resolveBundleWithOptions(files, depFiles []string, jobs int, needsInProcess bool, copts bundleCompileOpts) (res *compiledBundle, compileMS int64, cached bool, err error) {
 	if len(files) == 0 {
 		return nil, 0, false, fmt.Errorf("at least one .swift file is required")
 	}
@@ -260,6 +292,18 @@ func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProces
 		return nil, 0, false, err
 	}
 
+	var absVirtual map[string]string
+	if len(copts.VirtualFiles) > 0 {
+		absVirtual = make(map[string]string, len(copts.VirtualFiles))
+		for k, v := range copts.VirtualFiles {
+			ak, aErr := filepath.Abs(k)
+			if aErr != nil {
+				return nil, 0, false, fmt.Errorf("resolve virtual file %q: %w", k, aErr)
+			}
+			absVirtual[ak] = v
+		}
+	}
+
 	sortedFiles := append([]string(nil), absPaths...)
 	sort.Strings(sortedFiles)
 	sortedDeps := append([]string(nil), absDepPaths...)
@@ -267,14 +311,37 @@ func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProces
 	key := strings.Join(sortedFiles, "\x00") + "\x01" + strings.Join(sortedDeps, "\x00")
 
 	h := sha256.New()
+	if copts.AutoSPM {
+		_, _ = h.Write([]byte("autospm=1\x00"))
+	} else {
+		_, _ = h.Write([]byte("autospm=0\x00"))
+	}
 	for _, p := range sortedFiles {
+		if v, ok := absVirtual[p]; ok {
+			_, _ = h.Write([]byte("vf\x00" + p + "\x00" + v + "\x00"))
+			continue
+		}
 		if err := hashFile(h, "f", p); err != nil {
 			return nil, 0, false, err
 		}
 	}
 	for _, p := range sortedDeps {
+		if v, ok := absVirtual[p]; ok {
+			_, _ = h.Write([]byte("vd\x00" + p + "\x00" + v + "\x00"))
+			continue
+		}
 		if err := hashFile(h, "d", p); err != nil {
 			return nil, 0, false, err
+		}
+	}
+	if len(absVirtual) > 0 {
+		vKeys := make([]string, 0, len(absVirtual))
+		for k := range absVirtual {
+			vKeys = append(vKeys, k)
+		}
+		sort.Strings(vKeys)
+		for _, k := range vKeys {
+			_, _ = h.Write([]byte("v\x00" + k + "\x00" + absVirtual[k] + "\x00"))
 		}
 	}
 	contentHash := hex.EncodeToString(h.Sum(nil))
@@ -304,8 +371,8 @@ func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProces
 	}
 	salt := fmt.Sprintf("mcp%d", seq)
 
-	if st.opts.RenderWorkerExe != "" && !needsInProcess {
-		wRes, wMS, unsupported, wErr := st.compileListInWorker(absPaths, absDepPaths, jobs, modName, salt)
+	if st.opts.RenderWorkerExe != "" && !needsInProcess && len(absVirtual) == 0 {
+		wRes, wMS, unsupported, wErr := st.compileListInWorker(absPaths, absDepPaths, jobs, modName, salt, copts.AutoSPM)
 		if wErr == nil {
 			st.bundles[key] = &cachedBundle{
 				contentHash: contentHash,
@@ -320,22 +387,24 @@ func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProces
 			}, wMS, false, nil
 		}
 		if !unsupported {
-			return nil, wMS, false, wErr
+			return nil, wMS, false, formatDiagnosticErr(wErr)
 		}
 		// Fall through to in-process compilation when the worker binary predates _compile-list.
 	}
 
 	start := time.Now()
 	b, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
-		CacheDir:   st.opts.CacheDir,
-		ModuleName: modName,
-		Salt:       salt,
-		DepFiles:   absDepPaths,
-		Jobs:       jobs,
+		CacheDir:     st.opts.CacheDir,
+		ModuleName:   modName,
+		Salt:         salt,
+		DepFiles:     absDepPaths,
+		VirtualFiles: absVirtual,
+		AutoSPM:      copts.AutoSPM,
+		Jobs:         jobs,
 	}, absPaths...)
 	elapsedMS := time.Since(start).Milliseconds()
 	if err != nil {
-		return nil, elapsedMS, false, err
+		return nil, elapsedMS, false, formatDiagnosticErr(err)
 	}
 
 	entries := b.Entries()
@@ -365,7 +434,29 @@ func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProces
 	}, elapsedMS, false, nil
 }
 
-func (st *state) compileListInWorker(files, depFiles []string, jobs int, modName, salt string) (*compileListWorkerResult, int64, bool, error) {
+func formatDiagnosticErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	diags := preview.ParseDiagnostics(err.Error())
+	if len(diags) == 0 {
+		return err
+	}
+	var hints []string
+	seen := make(map[string]bool)
+	for _, d := range diags {
+		if d.Hint != "" && !seen[d.Hint] {
+			seen[d.Hint] = true
+			hints = append(hints, d.Hint)
+		}
+	}
+	if len(hints) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w\nHints:\n  - %s", err, strings.Join(hints, "\n  - "))
+}
+
+func (st *state) compileListInWorker(files, depFiles []string, jobs int, modName, salt string, autoSPM bool) (*compileListWorkerResult, int64, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 
@@ -381,6 +472,9 @@ func (st *state) compileListInWorker(files, depFiles []string, jobs int, modName
 	}
 	if jobs > 0 {
 		args = append(args, "-jobs", strconv.Itoa(jobs))
+	}
+	if !autoSPM {
+		args = append(args, "-auto-spm=false")
 	}
 	for _, dep := range depFiles {
 		args = append(args, "-dep", dep)

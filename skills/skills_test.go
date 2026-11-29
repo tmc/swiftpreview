@@ -36,6 +36,8 @@ func TestLoad(t *testing.T) {
 		"rapid-preview-workflow",
 		"swift-charts-design",
 		"swift-conventions",
+		"swiftui-gallery-annotations",
+		"swiftui-visual-qa",
 	}
 	if !reflect.DeepEqual(names, want) {
 		t.Errorf("names = %v, want %v", names, want)

@@ -20,26 +20,28 @@ description: "The edit, render, inspect loop for iterating on SwiftUI views with
 
 | Tool | When to use |
 | --- | --- |
-| `list_previews` | Enumerate `#Preview` blocks (names and indices) discovered in a Swift file. Accepts optional `dep_files` and `jobs`. |
-| `render_preview` | Compile and render a single `#Preview` to PNG; returns metadata (`color_space`, `visual_lint`, optional `accessibility_tree`, `view_hierarchy`, `frame_paths`), the image path, inline PNG(s), and any compiler diagnostics. |
+| `list_previews` | Enumerate `#Preview` blocks (names and indices) discovered in a Swift file. Accepts `dep_files`, `virtual_files`, `auto_spm`, and `jobs`. |
+| `render_preview` | Compile and render a single `#Preview` to PNG/PDF/APNG; supports `variants` contact sheets, `audit`, `assert`, `reference_png` diffing, `spatial_graph`, `profile_graph`, `frames`, `actions`, `image_policy`, `gallery_tile`, `include_annotations`, and opt-in `backend: "xcode"`. |
 | `render_all_previews` | Render every `#Preview` in a file in one call — ideal for verifying Light and Dark appearances or multiple states together. |
-| `edit_and_render` | Apply a targeted edit to a Swift file and immediately re-render the chosen preview in a single cycle. |
+| `edit_and_render` | Apply a targeted edit to a Swift file (with optional `rollback_on_error: true`) and immediately re-render the chosen preview in a single cycle. |
+| `compare_preview` | Diff two PNGs or render a `#Preview` against `reference_png`, returning `changed_pct`, `ssim`, `delta_e`, `hotspots`, assertion results, and an optional diff heatmap. |
 | `show_preview` | Display or switch the `#Preview` in the live window (`swiftpreview mcp -window`), hot-patching in place to keep `@State`. |
 | `run_code_snippet` | Compile and run a standalone Swift snippet without Xcode (`code`, optional `imports`, `timeout_seconds`), returning `stdout`, `stderr`, `exit_code`, `compile_ms`, `run_ms`. |
-| `get_skill` | Read a built-in skill document (`preview-rules`, `swift-conventions`, `swift-charts-design`, `rapid-preview-workflow`). |
+| `get_skill` | Read a built-in skill document (`preview-rules`, `swift-conventions`, `swift-charts-design`, `rapid-preview-workflow`, `swiftui-visual-qa`, `swiftui-gallery-annotations`). |
 
-Core preview tools (`list_previews`, `render_preview`, `render_all_previews`, `edit_and_render`, `show_preview`, `run_code_snippet`) are tagged with `_meta["anthropic/alwaysLoad"]: true`, while the 23 `ax_*` tools stay deferred until needed so agent context stays lean.
+Core preview tools (`list_previews`, `render_preview`, `render_all_previews`, `edit_and_render`, `compare_preview`, `show_preview`, `run_code_snippet`) are tagged with `_meta["anthropic/alwaysLoad"]: true`, while the 23 `ax_*` tools stay deferred until needed so agent context stays lean.
 
-### Render & build options
+### Render, QA, gallery & export options
 
-- **`renderer`**: defaults to `"hosting"` (offscreen `NSHostingController` / `NSWindow`), which renders native AppKit controls (`Toggle`, `TextField`, `Slider`, `Picker`, `ScrollView`) faithfully. Pass `"imagerenderer"` to opt into SwiftUI `ImageRenderer`.
-- **`fit`**: set `fit: true` to size each PNG to the view's intrinsic `fittingSize` instead of a fixed `width`/`height`.
-- **`color_space`**: defaults to `"p3"` (Display-P3 ICC profile); pass `"srgb"` to export sRGB. Output JSON includes `color_space`.
-- **`at` & `frames`**: pass `at` for a settle/animation wait duration before capture (e.g. `"0.5s"`), or `frames` (e.g. `["0.08s", "0.51s", "0.94s"]`) to capture multiple animation timestamps from one offscreen window and return `frame_paths` plus inline PNGs for every frame.
-- **`include_accessibility_tree`, `include_view_hierarchy`, `accessibility_mode`**: capture the live offscreen `NSAccessibility` tree (`accessibility_tree`) and/or `NSView` subview hierarchy (`view_hierarchy`) alongside the PNG; `accessibility_mode: true` enables high-contrast accessibility appearance and automatically captures `accessibility_tree`.
-- **`dep_files` & `jobs`**: pass shared token/model `.swift` files via `dep_files` so their compiled `.o` artifacts are cached separately for fast incremental rebuilds; set `jobs` to cap `swift-frontend` thread count under parallel swarms.
-- **`visual_lint`**: `render_preview`, `edit_and_render`, and `render_all_previews` automatically report `visual_lint` (`blank_frame`, `placeholder_pixels`, `warnings`) to catch blank frames or `ImageRenderer` placeholders before spending a vision turn.
-- **CLI parity, hook & live control**: `swiftpreview render` supports `-index`, `-name`, `-out-file`, `-renderer`, `-fit`, `-color-space`, `-at`, `-frames`, `-accessibility-tree`, `-view-hierarchy`, `-accessibility-mode`, `-dep`, `-jobs`, and `-json`; `swiftpreview hook` prints a Claude Code `PreToolUse` guard hook; `swiftpreview ctl` controls a running `swiftpreview show` window (`select`, `scheme`, `reload`, `screenshot`).
+- **`renderer` & `backend`**: defaults to `backend: "direct"` and `renderer: "hosting"` (persistent crash-isolated offscreen `NSHostingController` / `NSWindow`). Pass `backend: "xcode"` only when an `.xcodeproj` or iOS Simulator render via `xcrun mcpbridge` is explicitly required.
+- **`variants`**: pass `variants: ["light", "dark", "large"]` (or `"compact"`, `"ax"`, `"fit"`, `"800x600"`) to render each variant and stitch a labeled contact sheet PNG.
+- **`audit`, `assert` & `reference_png`**: set `audit: true` for WCAG contrast / HIG hit-target / overlap / clipping checks, `assert: ["not_blank", "no_placeholders", "contrast >= 4.5"]` for declarative gates, and `reference_png` (or `compare_preview`) for ΔE2000 / SSIM regression diffs.
+- **`image_policy`**: set `"on_fail"` or `"never"` when running automated assertions to save vision tokens when checks pass.
+- **`frames`, `actions` & `export_format`**: capture animation timestamps with `frames` or scripted click/drag/wait/snapshot reels with `actions`; set `export_format: "apng"` for lossless Display-P3 APNGs or `"pdf"` for crisp vector PDFs.
+- **`fit`, `color_space`, `spatial_graph` & `profile_graph`**: `fit: true` sizes to intrinsic `fittingSize`; `color_space` defaults to `"p3"`; `spatial_graph: true` returns a compact element layout summary; `profile_graph: true` samples `AttributeGraph` counters.
+- **Live gallery & human annotations**: set `gallery_tile: "<id>"` (or `SWIFTPREVIEW_GALLERY` env) to publish live cards to `swiftpreview gallery`; read MCP resource `preview://live/human-selection` (or pass `include_annotations: true`) to receive the human's latest click/marquee selection, `HitNode`, and 2× crop PNG.
+- **`virtual_files`, `auto_spm`, `rollback_on_error`, `dep_files`, `jobs`**: test unsaved edits with `virtual_files`, rely on `auto_spm: true` inside SwiftPM packages, and pass `rollback_on_error: true` on `edit_and_render` to restore files if compilation fails.
+- **CLI parity**: `swiftpreview render -inline` emits iTerm2/Kitty inline images; `swiftpreview test` runs `// swiftpreview:` pragma suites with `-json`, `-junit`, and `-golden-dir` (`-update`); `swiftpreview gallery` launches the live multi-agent gallery dashboard; `swiftpreview mcp -xcode-skills` surfaces exported Xcode 27.3 skills alongside built-in skills.
 
 ## Interactive testing in the live window
 

@@ -118,11 +118,25 @@ func (st *state) registerSkillTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "list_skills",
 		Title:       "List Skills",
-		Description: "List all baked-in SwiftUI preview, Swift, and Swift Charts skill guides.",
+		Description: "List all baked-in SwiftUI preview, Swift, and Swift Charts skill guides (plus exported Xcode skills when -xcode-skills is enabled).",
 	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, ListSkillsOutput, error) {
 		catalog := skills.Catalog()
-		out := ListSkillsOutput{Skills: make([]SkillInfo, 0, len(catalog))}
+		ext := defaultXcodeSkills.catalog()
+		out := ListSkillsOutput{Skills: make([]SkillInfo, 0, len(catalog)+len(ext))}
+		seen := make(map[string]bool, len(catalog))
 		for _, sk := range catalog {
+			seen[sk.Name] = true
+			out.Skills = append(out.Skills, SkillInfo{
+				Name:        sk.Name,
+				PromptName:  skillPromptName(sk.Name),
+				URI:         skillURI(sk.Name, "SKILL.md"),
+				Description: sk.Description,
+			})
+		}
+		for _, sk := range ext {
+			if seen[sk.Name] {
+				continue
+			}
 			out.Skills = append(out.Skills, SkillInfo{
 				Name:        sk.Name,
 				PromptName:  skillPromptName(sk.Name),
@@ -136,23 +150,35 @@ func (st *state) registerSkillTools(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{
 		Name:        "get_skill",
 		Title:       "Get Skill",
-		Description: "Read the full markdown contents of a baked-in skill by name.",
+		Description: "Read the full markdown contents of a baked-in or Xcode-exported skill by name.",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args GetSkillInput) (*mcp.CallToolResult, GetSkillOutput, error) {
-		sk, ok := skills.Lookup(args.Name)
-		if !ok {
-			return nil, GetSkillOutput{}, fmt.Errorf("unknown skill %q", args.Name)
+		if sk, ok := skills.Lookup(args.Name); ok {
+			content, err := skills.Read(sk.Name)
+			if err != nil {
+				return nil, GetSkillOutput{}, err
+			}
+			return nil, GetSkillOutput{
+				Name:        sk.Name,
+				PromptName:  skillPromptName(sk.Name),
+				URI:         skillURI(sk.Name, "SKILL.md"),
+				Description: sk.Description,
+				Content:     content,
+			}, nil
 		}
-		content, err := skills.Read(sk.Name)
-		if err != nil {
-			return nil, GetSkillOutput{}, err
+		if sk, ok := defaultXcodeSkills.lookup(args.Name); ok {
+			content, err := sk.readBody()
+			if err != nil {
+				return nil, GetSkillOutput{}, err
+			}
+			return nil, GetSkillOutput{
+				Name:        sk.Name,
+				PromptName:  skillPromptName(sk.Name),
+				URI:         skillURI(sk.Name, "SKILL.md"),
+				Description: sk.Description,
+				Content:     content,
+			}, nil
 		}
-		return nil, GetSkillOutput{
-			Name:        sk.Name,
-			PromptName:  skillPromptName(sk.Name),
-			URI:         skillURI(sk.Name, "SKILL.md"),
-			Description: sk.Description,
-			Content:     content,
-		}, nil
+		return nil, GetSkillOutput{}, fmt.Errorf("unknown skill %q", args.Name)
 	})
 }
 
@@ -217,10 +243,22 @@ func skillsList() (any, error) {
 		TTLMs:      skillsTTLMs,
 		CacheScope: "public",
 	}
+	seen := make(map[string]bool)
 	for _, sk := range skills.Catalog() {
+		seen[sk.Name] = true
 		e, err := newSkillEntry(sk)
 		if err != nil {
 			return nil, &jsonrpc.Error{Code: -32603, Message: err.Error()}
+		}
+		res.Skills = append(res.Skills, e)
+	}
+	for _, sk := range defaultXcodeSkills.catalog() {
+		if seen[sk.Name] {
+			continue
+		}
+		e, err := sk.toEntry()
+		if err != nil {
+			continue
 		}
 		res.Skills = append(res.Skills, e)
 	}
@@ -238,6 +276,21 @@ func skillsGet(params json.RawMessage) (any, error) {
 			continue
 		}
 		e, err := newSkillEntry(sk)
+		if err != nil {
+			return nil, &jsonrpc.Error{Code: -32603, Message: err.Error()}
+		}
+		return skillsGetResult{
+			ResultType: "complete",
+			Skill:      e,
+			TTLMs:      skillsTTLMs,
+			CacheScope: "public",
+		}, nil
+	}
+	for _, sk := range defaultXcodeSkills.catalog() {
+		if skillURI(sk.Name, "SKILL.md") != p.URI {
+			continue
+		}
+		e, err := sk.toEntry()
 		if err != nil {
 			return nil, &jsonrpc.Error{Code: -32603, Message: err.Error()}
 		}

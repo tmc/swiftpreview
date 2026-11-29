@@ -24,7 +24,29 @@ Always use the `#Preview` macro. Never use the deprecated `PreviewProvider` prot
 
 - `swiftpreview` compiles Swift files directly with `swift-frontend` + `ld` into a loadable `.dylib` (no Xcode or `xcodebuild`).
 - Previews are discovered by scanning `__TEXT,__swift5_proto` for `PreviewRegistry` conformances emitted by `#Preview`.
-- Keep preview files self-contained and import only Apple system frameworks (`SwiftUI`, `Charts`, `Foundation`, `Observation`, `AppKit`) or modules explicitly passed to the build.
+- **AutoSPM**: when a preview file lives inside a Swift Package Manager target (`Package.swift`), `auto_spm` (default `true`) automatically discovers sibling target `.swift` files as `dep_files` and adds `.build/` module and library search paths so internal types and dependencies compile with zero configuration.
+- **`virtual_files`**: pass unsaved in-memory Swift source overlays via `virtual_files: {"/path/to/File.swift": "..."}` to test speculative edits without mutating files on disk.
+- Keep standalone preview files self-contained and import Apple system frameworks (`SwiftUI`, `Charts`, `Foundation`, `Observation`, `AppKit`) or modules available via `AutoSPM` / `dep_files`.
+
+## Declarative `// swiftpreview:` pragmas
+
+Annotate `#Preview` files with comment pragmas so `swiftpreview test` can verify them automatically in CI or local loops:
+
+```swift
+// swiftpreview:audit AA
+// swiftpreview:variants light,dark,large
+// swiftpreview:assert not_blank
+// swiftpreview:assert no_placeholders
+// swiftpreview:assert contrast >= 4.5
+#Preview("Revenue Card") {
+    RevenueCardView(metrics: .sample)
+        .frame(width: 360, height: 240)
+        .padding()
+}
+```
+
+- Pragmas at the top of the file apply to all `#Preview` blocks in that file; pragmas placed directly above a `#Preview` block apply to that preview only.
+- Supported directives: `assert <expr>`, `variants <csv>`, `audit [AA|AAA]`, and `size <WxH>`.
 
 ## Hot-patch vs. full reload
 
