@@ -28,6 +28,8 @@ const (
 	defaultColorSpace  = "p3"
 )
 
+var alwaysLoadMeta = mcp.Meta{"anthropic/alwaysLoad": true}
+
 // PreviewInfo describes one discovered #Preview block.
 type PreviewInfo struct {
 	Index    int    `json:"index"`
@@ -54,40 +56,47 @@ type ListPreviewsOutput struct {
 
 // RenderPreviewInput is the input schema for render_preview.
 type RenderPreviewInput struct {
-	Files       []string `json:"files" jsonschema:"Paths to one or more .swift source files"`
-	DepFiles    []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
-	Jobs        int      `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
-	Name        string   `json:"name,omitempty" jsonschema:"Optional #Preview display name to render"`
-	Index       int      `json:"index,omitempty" jsonschema:"0-based index of #Preview to render (default 0)"`
-	Width       float64  `json:"width,omitempty" jsonschema:"Render width in points (default 640)"`
-	Height      float64  `json:"height,omitempty" jsonschema:"Render height in points (default 480)"`
-	Scale       float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
-	ColorScheme string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
-	Renderer    string   `json:"renderer,omitempty" jsonschema:"Offscreen renderer: hosting (default, supports AppKit controls and ScrollView) or imagerenderer"`
-	Fit         bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
-	ColorSpace  string   `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
-	At          string   `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
-	OutPath     string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
-	ShowWindow  bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
+	Files                    []string `json:"files" jsonschema:"Paths to one or more .swift source files"`
+	DepFiles                 []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	Jobs                     int      `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
+	Name                     string   `json:"name,omitempty" jsonschema:"Optional #Preview display name to render"`
+	Index                    int      `json:"index,omitempty" jsonschema:"0-based index of #Preview to render (default 0)"`
+	Width                    float64  `json:"width,omitempty" jsonschema:"Render width in points (default 640)"`
+	Height                   float64  `json:"height,omitempty" jsonschema:"Render height in points (default 480)"`
+	Scale                    float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
+	ColorScheme              string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
+	Renderer                 string   `json:"renderer,omitempty" jsonschema:"Offscreen renderer: hosting (default, supports AppKit controls and ScrollView) or imagerenderer"`
+	Fit                      bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
+	ColorSpace               string   `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
+	At                       string   `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
+	Frames                   []string `json:"frames,omitempty" jsonschema:"Optional animation timestamp offsets to capture from a single offscreen window (for example [\"0.08s\", \"0.51s\", \"0.94s\"])"`
+	IncludeAccessibilityTree bool     `json:"include_accessibility_tree,omitempty" jsonschema:"Include the live offscreen NSAccessibility tree in the response"`
+	IncludeViewHierarchy     bool     `json:"include_view_hierarchy,omitempty" jsonschema:"Include the live offscreen NSView subview hierarchy in the response"`
+	AccessibilityMode        bool     `json:"accessibility_mode,omitempty" jsonschema:"Enable accessibility mode (high-contrast appearance) and capture the accessibility tree"`
+	OutPath                  string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
+	ShowWindow               bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
 }
 
 // RenderPreviewOutput is the structured output of render_preview and edit_and_render.
 type RenderPreviewOutput struct {
-	Index       int               `json:"index"`
-	Name        string            `json:"name"`
-	Location    string            `json:"location"`
-	PNGPath     string            `json:"png_path"`
-	Width       float64           `json:"width"`
-	Height      float64           `json:"height"`
-	Scale       float64           `json:"scale"`
-	ColorScheme string            `json:"color_scheme"`
-	ColorSpace  string            `json:"color_space,omitempty"`
-	CompileMS   int64             `json:"compile_ms"`
-	RenderMS    int64             `json:"render_ms"`
-	Cached      bool              `json:"cached,omitempty"`
-	WindowShown bool              `json:"window_shown,omitempty"`
-	HotPatched  bool              `json:"hot_patched,omitempty"`
-	VisualLint  *VisualLintReport `json:"visual_lint,omitempty"`
+	Index             int               `json:"index"`
+	Name              string            `json:"name"`
+	Location          string            `json:"location"`
+	PNGPath           string            `json:"png_path"`
+	FramePaths        []string          `json:"frame_paths,omitempty"`
+	Width             float64           `json:"width"`
+	Height            float64           `json:"height"`
+	Scale             float64           `json:"scale"`
+	ColorScheme       string            `json:"color_scheme"`
+	ColorSpace        string            `json:"color_space,omitempty"`
+	CompileMS         int64             `json:"compile_ms"`
+	RenderMS          int64             `json:"render_ms"`
+	Cached            bool              `json:"cached,omitempty"`
+	WindowShown       bool              `json:"window_shown,omitempty"`
+	HotPatched        bool              `json:"hot_patched,omitempty"`
+	AccessibilityTree string            `json:"accessibility_tree,omitempty"`
+	ViewHierarchy     string            `json:"view_hierarchy,omitempty"`
+	VisualLint        *VisualLintReport `json:"visual_lint,omitempty"`
 }
 
 // ShowPreviewInput is the input schema for show_preview.
@@ -152,25 +161,29 @@ type RenderAllPreviewsOutput struct {
 
 // EditAndRenderInput is the input schema for edit_and_render.
 type EditAndRenderInput struct {
-	File        string   `json:"file" jsonschema:"Path to the .swift file to edit"`
-	Files       []string `json:"files,omitempty" jsonschema:"Optional full list of .swift files to compile together (defaults to [file])"`
-	DepFiles    []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
-	Jobs        int      `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
-	Target      string   `json:"target,omitempty" jsonschema:"Exact substring in file to replace (use target+replacement or content)"`
-	Replacement string   `json:"replacement,omitempty" jsonschema:"Replacement text for target"`
-	Content     string   `json:"content,omitempty" jsonschema:"Full replacement content for file (mutually exclusive with target)"`
-	PreviewName string   `json:"preview_name,omitempty" jsonschema:"Optional #Preview display name to render"`
-	Index       int      `json:"index,omitempty" jsonschema:"0-based index of #Preview to render (default 0)"`
-	Width       float64  `json:"width,omitempty" jsonschema:"Render width in points (default 640)"`
-	Height      float64  `json:"height,omitempty" jsonschema:"Render height in points (default 480)"`
-	Scale       float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
-	ColorScheme string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
-	Renderer    string   `json:"renderer,omitempty" jsonschema:"Offscreen renderer: hosting (default, supports AppKit controls and ScrollView) or imagerenderer"`
-	Fit         bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
-	ColorSpace  string   `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
-	At          string   `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
-	OutPath     string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
-	ShowWindow  bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
+	File                     string   `json:"file" jsonschema:"Path to the .swift file to edit"`
+	Files                    []string `json:"files,omitempty" jsonschema:"Optional full list of .swift files to compile together (defaults to [file])"`
+	DepFiles                 []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	Jobs                     int      `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
+	Target                   string   `json:"target,omitempty" jsonschema:"Exact substring in file to replace (use target+replacement or content)"`
+	Replacement              string   `json:"replacement,omitempty" jsonschema:"Replacement text for target"`
+	Content                  string   `json:"content,omitempty" jsonschema:"Full replacement content for file (mutually exclusive with target)"`
+	PreviewName              string   `json:"preview_name,omitempty" jsonschema:"Optional #Preview display name to render"`
+	Index                    int      `json:"index,omitempty" jsonschema:"0-based index of #Preview to render (default 0)"`
+	Width                    float64  `json:"width,omitempty" jsonschema:"Render width in points (default 640)"`
+	Height                   float64  `json:"height,omitempty" jsonschema:"Render height in points (default 480)"`
+	Scale                    float64  `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
+	ColorScheme              string   `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
+	Renderer                 string   `json:"renderer,omitempty" jsonschema:"Offscreen renderer: hosting (default, supports AppKit controls and ScrollView) or imagerenderer"`
+	Fit                      bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
+	ColorSpace               string   `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
+	At                       string   `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
+	Frames                   []string `json:"frames,omitempty" jsonschema:"Optional animation timestamp offsets to capture from a single offscreen window (for example [\"0.08s\", \"0.51s\", \"0.94s\"])"`
+	IncludeAccessibilityTree bool     `json:"include_accessibility_tree,omitempty" jsonschema:"Include the live offscreen NSAccessibility tree in the response"`
+	IncludeViewHierarchy     bool     `json:"include_view_hierarchy,omitempty" jsonschema:"Include the live offscreen NSView subview hierarchy in the response"`
+	AccessibilityMode        bool     `json:"accessibility_mode,omitempty" jsonschema:"Enable accessibility mode (high-contrast appearance) and capture the accessibility tree"`
+	OutPath                  string   `json:"out_path,omitempty" jsonschema:"Optional output PNG file path"`
+	ShowWindow               bool     `json:"show_window,omitempty" jsonschema:"Also display/hot-reload this preview in the live macOS window (requires swiftpreview mcp -window)"`
 }
 
 func (st *state) registerPreviewTools(s *mcp.Server) {
@@ -178,6 +191,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 		Name:        "list_previews",
 		Title:       "List Previews",
 		Description: "Compile one or more .swift files and discover all SwiftUI #Preview entries.",
+		Meta:        alwaysLoadMeta,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args ListPreviewsInput) (*mcp.CallToolResult, ListPreviewsOutput, error) {
 		cb, compileMS, cached, err := st.resolveBundle(args.Files, args.DepFiles, args.Jobs, false)
 		if err != nil {
@@ -195,6 +209,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 		Name:        "render_preview",
 		Title:       "Render Preview",
 		Description: "Compile and render a selected SwiftUI #Preview to PNG, returning metadata and inline image content.",
+		Meta:        alwaysLoadMeta,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args RenderPreviewInput) (*mcp.CallToolResult, RenderPreviewOutput, error) {
 		return st.handleRenderPreview(args)
 	})
@@ -203,6 +218,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 		Name:        "render_all_previews",
 		Title:       "Render All Previews",
 		Description: "Compile once and render every SwiftUI #Preview block in the given files to PNGs.",
+		Meta:        alwaysLoadMeta,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args RenderAllPreviewsInput) (*mcp.CallToolResult, RenderAllPreviewsOutput, error) {
 		return st.handleRenderAllPreviews(args)
 	})
@@ -211,6 +227,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 		Name:        "edit_and_render",
 		Title:       "Edit and Render Preview",
 		Description: "Atomically edit a .swift file, compile immediately, and render the selected #Preview to PNG in one round-trip.",
+		Meta:        alwaysLoadMeta,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args EditAndRenderInput) (*mcp.CallToolResult, RenderPreviewOutput, error) {
 		return st.handleEditAndRender(args)
 	})
@@ -219,6 +236,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 		Name:        "show_preview",
 		Title:       "Show Live Preview Window",
 		Description: "Compile and display (or hot-patch in place preserving @State) a #Preview in the live interactive macOS window (requires swiftpreview mcp -window).",
+		Meta:        alwaysLoadMeta,
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args ShowPreviewInput) (*mcp.CallToolResult, ShowPreviewOutput, error) {
 		return st.handleShowPreview(args)
 	})
@@ -236,7 +254,7 @@ func (st *state) handleShowPreview(args ShowPreviewInput) (*mcp.CallToolResult, 
 	if err != nil {
 		return nil, ShowPreviewOutput{}, err
 	}
-	params, err := normalizeRenderParams(defaultWidth, defaultHeight, defaultScale, args.ColorScheme, "", false, "", "")
+	params, err := normalizeRenderParams(defaultWidth, defaultHeight, defaultScale, args.ColorScheme, "", false, "", "", nil, false, false, false)
 	if err != nil {
 		return nil, ShowPreviewOutput{}, err
 	}
@@ -256,7 +274,20 @@ func (st *state) handleShowPreview(args ShowPreviewInput) (*mcp.CallToolResult, 
 }
 
 func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResult, RenderPreviewOutput, error) {
-	params, err := normalizeRenderParams(args.Width, args.Height, args.Scale, args.ColorScheme, args.Renderer, args.Fit, args.ColorSpace, args.At)
+	params, err := normalizeRenderParams(
+		args.Width,
+		args.Height,
+		args.Scale,
+		args.ColorScheme,
+		args.Renderer,
+		args.Fit,
+		args.ColorSpace,
+		args.At,
+		args.Frames,
+		args.IncludeAccessibilityTree,
+		args.IncludeViewHierarchy,
+		args.AccessibilityMode,
+	)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, err
 	}
@@ -280,6 +311,7 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 	}
 
 	outPath := args.OutPath
+	tempPlaceholder := false
 	if outPath == "" {
 		f, err := os.CreateTemp("", fmt.Sprintf("swiftpreview-%02d-*.png", idx))
 		if err != nil {
@@ -287,6 +319,7 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 		}
 		outPath = f.Name()
 		_ = f.Close()
+		tempPlaceholder = true
 	} else {
 		if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 			return nil, RenderPreviewOutput{}, fmt.Errorf("create output directory: %w", err)
@@ -297,11 +330,33 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 	if err != nil {
 		return nil, RenderPreviewOutput{}, err
 	}
-	pngBytes, err := os.ReadFile(outPath)
-	if err != nil {
-		return nil, RenderPreviewOutput{}, fmt.Errorf("read rendered png: %w", err)
+
+	var pngPath string
+	var framePaths []string
+	var images [][]byte
+	if len(outcome.framePaths) > 0 {
+		if tempPlaceholder {
+			_ = os.Remove(outPath)
+		}
+		framePaths = outcome.framePaths
+		pngPath = framePaths[0]
+		images = make([][]byte, 0, len(framePaths))
+		for _, fp := range framePaths {
+			b, err := os.ReadFile(fp)
+			if err != nil {
+				return nil, RenderPreviewOutput{}, fmt.Errorf("read rendered frame png %q: %w", fp, err)
+			}
+			images = append(images, b)
+		}
+	} else {
+		pngPath = outPath
+		pngBytes, err := os.ReadFile(outPath)
+		if err != nil {
+			return nil, RenderPreviewOutput{}, fmt.Errorf("read rendered png: %w", err)
+		}
+		images = [][]byte{pngBytes}
 	}
-	lint := lintPNG(outPath)
+	lint := lintPNG(pngPath)
 
 	var windowShown, hotPatched bool
 	if wantsWindow {
@@ -314,37 +369,42 @@ func (st *state) handleRenderPreview(args RenderPreviewInput) (*mcp.CallToolResu
 	}
 
 	out := RenderPreviewOutput{
-		Index:       idx,
-		Name:        info.Name,
-		Location:    info.Location,
-		PNGPath:     outPath,
-		Width:       outcome.width,
-		Height:      outcome.height,
-		Scale:       params.scale,
-		ColorScheme: params.schemeName,
-		ColorSpace:  outcome.colorSpace,
-		CompileMS:   compileMS,
-		RenderMS:    outcome.renderMS,
-		Cached:      cached,
-		WindowShown: windowShown,
-		HotPatched:  hotPatched,
-		VisualLint:  lint,
+		Index:             idx,
+		Name:              info.Name,
+		Location:          info.Location,
+		PNGPath:           pngPath,
+		FramePaths:        framePaths,
+		Width:             outcome.width,
+		Height:            outcome.height,
+		Scale:             params.scale,
+		ColorScheme:       params.schemeName,
+		ColorSpace:        outcome.colorSpace,
+		CompileMS:         compileMS,
+		RenderMS:          outcome.renderMS,
+		Cached:            cached,
+		WindowShown:       windowShown,
+		HotPatched:        hotPatched,
+		AccessibilityTree: outcome.accessibilityTree,
+		ViewHierarchy:     outcome.viewHierarchy,
+		VisualLint:        lint,
 	}
 	metaJSON, err := json.Marshal(out)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, err
 	}
+	content := make([]mcp.Content, 0, 1+len(images))
+	content = append(content, &mcp.TextContent{Text: string(metaJSON)})
+	for _, imgBytes := range images {
+		content = append(content, &mcp.ImageContent{Data: imgBytes, MIMEType: "image/png"})
+	}
 	res := &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(metaJSON)},
-			&mcp.ImageContent{Data: pngBytes, MIMEType: "image/png"},
-		},
+		Content: content,
 	}
 	return res, out, nil
 }
 
 func (st *state) handleRenderAllPreviews(args RenderAllPreviewsInput) (*mcp.CallToolResult, RenderAllPreviewsOutput, error) {
-	params, err := normalizeRenderParams(args.Width, args.Height, args.Scale, args.ColorScheme, args.Renderer, args.Fit, args.ColorSpace, args.At)
+	params, err := normalizeRenderParams(args.Width, args.Height, args.Scale, args.ColorScheme, args.Renderer, args.Fit, args.ColorSpace, args.At, nil, false, false, false)
 	if err != nil {
 		return nil, RenderAllPreviewsOutput{}, err
 	}
@@ -469,55 +529,86 @@ func (st *state) handleEditAndRender(args EditAndRenderInput) (*mcp.CallToolResu
 	}
 
 	return st.handleRenderPreview(RenderPreviewInput{
-		Files:       compileFiles,
-		DepFiles:    args.DepFiles,
-		Jobs:        args.Jobs,
-		Name:        args.PreviewName,
-		Index:       args.Index,
-		Width:       args.Width,
-		Height:      args.Height,
-		Scale:       args.Scale,
-		ColorScheme: args.ColorScheme,
-		Renderer:    args.Renderer,
-		Fit:         args.Fit,
-		ColorSpace:  args.ColorSpace,
-		At:          args.At,
-		OutPath:     args.OutPath,
-		ShowWindow:  args.ShowWindow,
+		Files:                    compileFiles,
+		DepFiles:                 args.DepFiles,
+		Jobs:                     args.Jobs,
+		Name:                     args.PreviewName,
+		Index:                    args.Index,
+		Width:                    args.Width,
+		Height:                   args.Height,
+		Scale:                    args.Scale,
+		ColorScheme:              args.ColorScheme,
+		Renderer:                 args.Renderer,
+		Fit:                      args.Fit,
+		ColorSpace:               args.ColorSpace,
+		At:                       args.At,
+		Frames:                   args.Frames,
+		IncludeAccessibilityTree: args.IncludeAccessibilityTree,
+		IncludeViewHierarchy:     args.IncludeViewHierarchy,
+		AccessibilityMode:        args.AccessibilityMode,
+		OutPath:                  args.OutPath,
+		ShowWindow:               args.ShowWindow,
 	})
 }
 
 type renderParams struct {
-	width      float64
-	height     float64
-	scale      float64
-	schemeName string
-	scheme     ui.ColorScheme
-	renderer   string
-	fit        bool
-	colorSpace string
-	wait       time.Duration
+	width                    float64
+	height                   float64
+	scale                    float64
+	schemeName               string
+	scheme                   ui.ColorScheme
+	renderer                 string
+	fit                      bool
+	colorSpace               string
+	wait                     time.Duration
+	frames                   []time.Duration
+	includeAccessibilityTree bool
+	includeViewHierarchy     bool
+	accessibilityMode        bool
 }
 
 type renderOutcome struct {
-	width      float64
-	height     float64
-	colorSpace string
-	renderMS   int64
+	width             float64
+	height            float64
+	colorSpace        string
+	renderMS          int64
+	accessibilityTree string
+	viewHierarchy     string
+	framePaths        []string
+}
+
+type renderDylibFrameWorkerResult struct {
+	OffsetMS          int64   `json:"offset_ms"`
+	PNGPath           string  `json:"png_path"`
+	Width             float64 `json:"width"`
+	Height            float64 `json:"height"`
+	PixelWidth        int     `json:"pixel_width"`
+	PixelHeight       int     `json:"pixel_height"`
+	ColorSpace        string  `json:"color_space"`
+	AccessibilityTree string  `json:"accessibility_tree,omitempty"`
+	ViewHierarchy     string  `json:"view_hierarchy,omitempty"`
 }
 
 type renderDylibWorkerResult struct {
-	Width       float64 `json:"width"`
-	Height      float64 `json:"height"`
-	PixelWidth  int     `json:"pixel_width"`
-	PixelHeight int     `json:"pixel_height"`
-	ColorSpace  string  `json:"color_space"`
+	Width             float64                        `json:"width"`
+	Height            float64                        `json:"height"`
+	PixelWidth        int                            `json:"pixel_width"`
+	PixelHeight       int                            `json:"pixel_height"`
+	ColorSpace        string                         `json:"color_space"`
+	AccessibilityTree string                         `json:"accessibility_tree,omitempty"`
+	ViewHierarchy     string                         `json:"view_hierarchy,omitempty"`
+	Frames            []renderDylibFrameWorkerResult `json:"frames,omitempty"`
 }
 
 func (st *state) renderEntryPNG(dylibPath, outPath string, index int, previewName string, entry *preview.Entry, params renderParams) (renderOutcome, error) {
 	start := time.Now()
 	if st.opts.RenderWorkerExe != "" && dylibPath != "" {
 		timeout := 30*time.Second + params.wait
+		for _, off := range params.frames {
+			if off > 0 {
+				timeout += off
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
@@ -542,9 +633,25 @@ func (st *state) renderEntryPNG(dylibPath, outPath string, index int, previewNam
 		if params.wait > 0 {
 			fullArgs = append(fullArgs, "-wait", params.wait.String())
 		}
+		if params.includeAccessibilityTree {
+			fullArgs = append(fullArgs, "-accessibility-tree")
+		}
+		if params.includeViewHierarchy {
+			fullArgs = append(fullArgs, "-view-hierarchy")
+		}
+		if params.accessibilityMode {
+			fullArgs = append(fullArgs, "-accessibility-mode")
+		}
+		if len(params.frames) > 0 {
+			parts := make([]string, len(params.frames))
+			for i, off := range params.frames {
+				parts[i] = off.String()
+			}
+			fullArgs = append(fullArgs, "-frames", strings.Join(parts, ","))
+		}
 
 		stdoutBuf, stderrBuf, err := runWorkerCmd(ctx, st.opts.RenderWorkerExe, fullArgs)
-		if err != nil && strings.Contains(stderrBuf, "flag provided but not defined") {
+		if err != nil && strings.Contains(stderrBuf, "flag provided but not defined") && len(params.frames) == 0 {
 			// Fall back to base flags when running against an older swiftpreview binary.
 			stdoutBuf, stderrBuf, err = runWorkerCmd(ctx, st.opts.RenderWorkerExe, baseArgs)
 			elapsedMS := time.Since(start).Milliseconds()
@@ -582,6 +689,14 @@ func (st *state) renderEntryPNG(dylibPath, outPath string, index int, previewNam
 				if parsed.ColorSpace != "" {
 					outcome.colorSpace = parsed.ColorSpace
 				}
+				outcome.accessibilityTree = parsed.AccessibilityTree
+				outcome.viewHierarchy = parsed.ViewHierarchy
+				if len(parsed.Frames) > 0 {
+					outcome.framePaths = make([]string, 0, len(parsed.Frames))
+					for _, fr := range parsed.Frames {
+						outcome.framePaths = append(outcome.framePaths, fr.PNGPath)
+					}
+				}
 			}
 		}
 		return outcome, nil
@@ -592,18 +707,66 @@ func (st *state) renderEntryPNG(dylibPath, outPath string, index int, previewNam
 	}
 
 	if params.renderer == "hosting" {
+		renderOpts := ui.RenderOptions{
+			Width:                    params.width,
+			Height:                   params.height,
+			Scale:                    params.scale,
+			Fit:                      params.fit,
+			ColorSpace:               params.colorSpace,
+			Wait:                     params.wait,
+			Dark:                     params.scheme == ui.ColorSchemeDark,
+			IncludeAccessibilityTree: params.includeAccessibilityTree,
+			IncludeViewHierarchy:     params.includeViewHierarchy,
+			AccessibilityMode:        params.accessibilityMode,
+		}
+
+		if len(params.frames) > 0 {
+			framePaths := make([]string, len(params.frames))
+			for fi := range params.frames {
+				framePaths[fi] = frameOutputPath(outPath, fi)
+			}
+			var fRes []ui.RenderResult
+			var renderErr error
+			st.runOnMain(func() {
+				fRes, renderErr = ui.RenderHostingFrames(entry.View().ColorScheme(params.scheme), renderOpts, params.frames, framePaths)
+			})
+			elapsedMS := time.Since(start).Milliseconds()
+			if renderErr != nil {
+				return renderOutcome{renderMS: elapsedMS}, fmt.Errorf("render %q frames: %w", previewName, renderErr)
+			}
+			outW := params.width
+			outH := params.height
+			cs := params.colorSpace
+			var axTree, viewHier string
+			if len(fRes) > 0 {
+				first := fRes[0]
+				if first.Width > 0 {
+					outW = first.Width
+				}
+				if first.Height > 0 {
+					outH = first.Height
+				}
+				if first.ColorSpace != "" {
+					cs = first.ColorSpace
+				}
+				axTree = first.AccessibilityTree
+				viewHier = first.ViewHierarchy
+			}
+			return renderOutcome{
+				width:             outW,
+				height:            outH,
+				colorSpace:        cs,
+				renderMS:          elapsedMS,
+				accessibilityTree: axTree,
+				viewHierarchy:     viewHier,
+				framePaths:        framePaths,
+			}, nil
+		}
+
 		var res ui.RenderResult
 		var renderErr error
 		st.runOnMain(func() {
-			res, renderErr = ui.RenderHostingPNG(outPath, entry.View().ColorScheme(params.scheme), ui.RenderOptions{
-				Width:      params.width,
-				Height:     params.height,
-				Scale:      params.scale,
-				Fit:        params.fit,
-				ColorSpace: params.colorSpace,
-				Wait:       params.wait,
-				Dark:       params.scheme == ui.ColorSchemeDark,
-			})
+			res, renderErr = ui.RenderHostingPNG(outPath, entry.View().ColorScheme(params.scheme), renderOpts)
 		})
 		elapsedMS := time.Since(start).Milliseconds()
 		if renderErr != nil {
@@ -622,10 +785,12 @@ func (st *state) renderEntryPNG(dylibPath, outPath string, index int, previewNam
 			cs = params.colorSpace
 		}
 		return renderOutcome{
-			width:      outW,
-			height:     outH,
-			colorSpace: cs,
-			renderMS:   elapsedMS,
+			width:             outW,
+			height:            outH,
+			colorSpace:        cs,
+			renderMS:          elapsedMS,
+			accessibilityTree: res.AccessibilityTree,
+			viewHierarchy:     res.ViewHierarchy,
 		}, nil
 	}
 
@@ -687,7 +852,7 @@ func selectPreviewInfo(previews []PreviewInfo, name string, index int) (int, Pre
 	return index, previews[index], nil
 }
 
-func normalizeRenderParams(width, height, scale float64, colorScheme, renderer string, fit bool, colorSpace, at string) (renderParams, error) {
+func normalizeRenderParams(width, height, scale float64, colorScheme, renderer string, fit bool, colorSpace, at string, frames []string, includeAccessibilityTree, includeViewHierarchy, accessibilityMode bool) (renderParams, error) {
 	w := width
 	if w <= 0 {
 		w = defaultWidth
@@ -738,27 +903,73 @@ func normalizeRenderParams(width, height, scale float64, colorScheme, renderer s
 
 	var wait time.Duration
 	if strings.TrimSpace(at) != "" {
-		d, err := time.ParseDuration(strings.TrimSpace(at))
+		d, err := parseDurationString(at)
 		if err != nil {
 			return renderParams{}, fmt.Errorf("invalid at duration %q: %w", at, err)
-		}
-		if d < 0 {
-			return renderParams{}, fmt.Errorf("invalid at duration %q: must be non-negative", at)
 		}
 		wait = d
 	}
 
+	var frameOffsets []time.Duration
+	if len(frames) > 0 {
+		if rend != "hosting" {
+			return renderParams{}, fmt.Errorf("frames requires renderer \"hosting\"")
+		}
+		frameOffsets = make([]time.Duration, 0, len(frames))
+		for _, f := range frames {
+			d, err := parseDurationString(f)
+			if err != nil {
+				return renderParams{}, fmt.Errorf("invalid frame duration %q: %w", f, err)
+			}
+			frameOffsets = append(frameOffsets, d)
+		}
+	}
+
 	return renderParams{
-		width:      w,
-		height:     h,
-		scale:      sc,
-		schemeName: schemeName,
-		scheme:     scheme,
-		renderer:   rend,
-		fit:        fit,
-		colorSpace: cs,
-		wait:       wait,
+		width:                    w,
+		height:                   h,
+		scale:                    sc,
+		schemeName:               schemeName,
+		scheme:                   scheme,
+		renderer:                 rend,
+		fit:                      fit,
+		colorSpace:               cs,
+		wait:                     wait,
+		frames:                   frameOffsets,
+		includeAccessibilityTree: includeAccessibilityTree,
+		includeViewHierarchy:     includeViewHierarchy,
+		accessibilityMode:        accessibilityMode,
 	}, nil
+}
+
+func parseDurationString(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if d, err := time.ParseDuration(s); err == nil {
+		if d < 0 {
+			return 0, fmt.Errorf("must be non-negative")
+		}
+		return d, nil
+	}
+	secs, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, err
+	}
+	if secs < 0 {
+		return 0, fmt.Errorf("must be non-negative")
+	}
+	return time.Duration(secs * float64(time.Second)), nil
+}
+
+func frameOutputPath(outFile string, frameIndex int) string {
+	ext := filepath.Ext(outFile)
+	if ext == "" {
+		ext = ".png"
+	}
+	base := strings.TrimSuffix(outFile, ext)
+	return fmt.Sprintf("%s-f%02d%s", base, frameIndex, ext)
 }
 
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {

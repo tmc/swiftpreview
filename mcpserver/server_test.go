@@ -109,19 +109,38 @@ func TestServerDiscoveryAndSkills(t *testing.T) {
 		t.Fatalf("ListTools: %v", err)
 	}
 	toolNames := make(map[string]bool, len(toolsRes.Tools))
+	toolsByName := make(map[string]*mcp.Tool, len(toolsRes.Tools))
 	for _, tool := range toolsRes.Tools {
 		toolNames[tool.Name] = true
+		toolsByName[tool.Name] = tool
 	}
-	for _, want := range []string{
+	coreAlwaysLoad := []string{
 		"list_previews",
 		"render_preview",
 		"render_all_previews",
 		"edit_and_render",
-		"list_skills",
-		"get_skill",
-	} {
+		"show_preview",
+		"run_code_snippet",
+	}
+	for _, want := range append(append([]string(nil), coreAlwaysLoad...), "list_skills", "get_skill") {
 		if !toolNames[want] {
 			t.Errorf("missing tool %q in ListTools", want)
+		}
+	}
+	for _, name := range coreAlwaysLoad {
+		tool := toolsByName[name]
+		if tool == nil {
+			continue
+		}
+		if v, ok := tool.Meta["anthropic/alwaysLoad"].(bool); !ok || !v {
+			t.Errorf("tool %q _meta[anthropic/alwaysLoad] = %v (%T), want true", name, tool.Meta["anthropic/alwaysLoad"], tool.Meta["anthropic/alwaysLoad"])
+		}
+	}
+	for _, deferred := range []string{"list_skills", "get_skill"} {
+		if tool := toolsByName[deferred]; tool != nil {
+			if _, ok := tool.Meta["anthropic/alwaysLoad"]; ok {
+				t.Errorf("deferred tool %q unexpectedly sets anthropic/alwaysLoad", deferred)
+			}
 		}
 	}
 
@@ -882,6 +901,182 @@ esac
 	}
 	if out.VisualLint == nil || out.VisualLint.BlankFrame {
 		t.Errorf("unexpected visual_lint: %+v", out.VisualLint)
+	}
+}
+
+func TestRenderPreviewTreesAndFrames(t *testing.T) {
+	ctx := context.Background()
+	session, cleanup := startTestSession(t)
+	defer cleanup()
+
+	workDir := t.TempDir()
+	swiftPath := filepath.Join(workDir, "SampleCard.swift")
+	if err := os.WriteFile(swiftPath, []byte(testPreviewSwift), 0o644); err != nil {
+		t.Fatalf("write swift file: %v", err)
+	}
+
+	// 1. render_preview with include_accessibility_tree + include_view_hierarchy
+	treeRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files":                      []string{swiftPath},
+			"name":                       "Primary Card",
+			"width":                      320,
+			"height":                     200,
+			"scale":                      1,
+			"include_accessibility_tree": true,
+			"include_view_hierarchy":     true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(trees): %v", err)
+	}
+	if treeRes.IsError {
+		t.Fatalf("render_preview(trees) error: %s", extractText(treeRes))
+	}
+	var treeOut RenderPreviewOutput
+	unmarshalTextContent(t, treeRes, &treeOut)
+	if strings.TrimSpace(treeOut.AccessibilityTree) == "" {
+		t.Errorf("expected non-empty accessibility_tree, got empty")
+	}
+	if strings.TrimSpace(treeOut.ViewHierarchy) == "" {
+		t.Errorf("expected non-empty view_hierarchy, got empty")
+	}
+	_ = extractImagePNG(t, treeRes)
+
+	// 2. render_preview with frames: ["20ms", "60ms"]
+	frameOutPath := filepath.Join(workDir, "anim.png")
+	framesRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "render_preview",
+		Arguments: map[string]any{
+			"files":    []string{swiftPath},
+			"name":     "Primary Card",
+			"width":    320,
+			"height":   200,
+			"scale":    1,
+			"frames":   []string{"20ms", "60ms"},
+			"out_path": frameOutPath,
+		},
+	})
+	if err != nil {
+		t.Fatalf("render_preview(frames): %v", err)
+	}
+	if framesRes.IsError {
+		t.Fatalf("render_preview(frames) error: %s", extractText(framesRes))
+	}
+	var framesOut RenderPreviewOutput
+	unmarshalTextContent(t, framesRes, &framesOut)
+	if len(framesOut.FramePaths) != 2 {
+		t.Fatalf("len(frame_paths) = %d, want 2: %+v", len(framesOut.FramePaths), framesOut.FramePaths)
+	}
+	for i, fp := range framesOut.FramePaths {
+		data, err := os.ReadFile(fp)
+		if err != nil {
+			t.Errorf("read frame %d (%s): %v", i, fp, err)
+			continue
+		}
+		if _, err := png.Decode(bytes.NewReader(data)); err != nil {
+			t.Errorf("decode frame %d (%s): %v", i, fp, err)
+		}
+	}
+	imgCount := 0
+	for _, c := range framesRes.Content {
+		if ic, ok := c.(*mcp.ImageContent); ok {
+			if ic.MIMEType != "image/png" {
+				t.Errorf("frame ImageContent MIMEType = %q, want image/png", ic.MIMEType)
+			}
+			if _, err := png.Decode(bytes.NewReader(ic.Data)); err != nil {
+				t.Errorf("decode inline frame PNG %d: %v", imgCount, err)
+			}
+			imgCount++
+		}
+	}
+	if imgCount != 2 {
+		t.Errorf("inline ImageContent count = %d, want 2", imgCount)
+	}
+}
+
+func TestRunCodeSnippet(t *testing.T) {
+	ctx := context.Background()
+	session, cleanup := startTestSession(t)
+	defer cleanup()
+
+	// 1. Valid Swift snippet
+	okRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "run_code_snippet",
+		Arguments: map[string]any{
+			"code": "print(21 * 2)",
+		},
+	})
+	if err != nil {
+		t.Fatalf("run_code_snippet(valid): %v", err)
+	}
+	if okRes.IsError {
+		t.Fatalf("run_code_snippet(valid) error: %s", extractText(okRes))
+	}
+	var okOut RunCodeSnippetOutput
+	unmarshalTextContent(t, okRes, &okOut)
+	if okOut.Stdout != "42\n" {
+		t.Errorf("stdout = %q, want %q", okOut.Stdout, "42\n")
+	}
+	if okOut.ExitCode != 0 {
+		t.Errorf("exit_code = %d, want 0", okOut.ExitCode)
+	}
+
+	// 2. Compile error returns clean swiftc diagnostics
+	badRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "run_code_snippet",
+		Arguments: map[string]any{
+			"code": `let x: Int = "not an int"`,
+		},
+	})
+	if err != nil {
+		t.Fatalf("run_code_snippet(compile error): %v", err)
+	}
+	if !badRes.IsError {
+		t.Fatal("expected IsError=true on Swift compile error")
+	}
+	diag := extractText(badRes)
+	if !strings.Contains(diag, "String") || !strings.Contains(diag, "Int") {
+		t.Errorf("expected swiftc type error diagnostic, got:\n%s", diag)
+	}
+}
+
+func TestAlwaysLoadExcludesAXTools(t *testing.T) {
+	ctx := context.Background()
+	srv := NewServer(Options{
+		CacheDir:     t.TempDir(),
+		RenderOnMain: testDispatcher.Dispatch,
+		AXTools:      true,
+	})
+	client := mcp.NewClient(&mcp.Implementation{Name: "meta-test", Version: "0.0.1"}, nil)
+	st, ct := mcp.NewInMemoryTransports()
+	srvSess, err := srv.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatalf("server connect: %v", err)
+	}
+	defer func() { _ = srvSess.Close() }()
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+
+	toolsRes, err := sess.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	axCount := 0
+	for _, tool := range toolsRes.Tools {
+		if strings.HasPrefix(tool.Name, "ax_") {
+			axCount++
+			if _, ok := tool.Meta["anthropic/alwaysLoad"]; ok {
+				t.Errorf("ax tool %q should be deferred (no anthropic/alwaysLoad)", tool.Name)
+			}
+		}
+	}
+	if axCount == 0 {
+		t.Fatal("expected ax_* tools to be registered when AXTools=true")
 	}
 }
 

@@ -30,7 +30,8 @@ Recommended workflow:
 2. Use edit_and_render to apply an edit, compile, and receive an inline PNG preview in a single round-trip (pass show_window: true when running with -window to also hot-reload the live interactive window with @State preserved). On compile failure, full swiftc diagnostics are returned immediately so you can fix and retry.
 3. Use show_preview to display or switch previews in the live interactive macOS window without saving a PNG.
 4. Use render_all_previews to snapshot every #Preview block in a file set at once.
-5. Use list_previews and render_preview to inspect and render individual #Preview blocks.`
+5. Use list_previews and render_preview to inspect and render individual #Preview blocks (with optional include_accessibility_tree, include_view_hierarchy, accessibility_mode, and frames animation captures).
+6. Use run_code_snippet to compile and execute standalone Swift snippets without Xcode.`
 
 // Options configures an MCP server created by [NewServer].
 type Options struct {
@@ -187,6 +188,7 @@ func NewServer(opts Options) *mcp.Server {
 
 	st.registerSkills(s)
 	st.registerPreviewTools(s)
+	st.registerSnippetTool(s)
 	if opts.AXTools {
 		// axTools is a fixed list of known tools (see TestAXTools), so
 		// this fails only on a programming mistake. Serve the preview
@@ -194,7 +196,7 @@ func NewServer(opts Options) *mcp.Server {
 		if err := registerAXTools(s); err != nil {
 			log.Printf("mcpserver: %v", err)
 		}
-		s.AddReceivingMiddleware(st.axScope, st.axMainThread)
+		s.AddReceivingMiddleware(st.axScope, st.axMainThread, st.deferAXTools)
 	}
 	return s
 }
@@ -205,6 +207,43 @@ func (st *state) runOnMain(fn func()) {
 		return
 	}
 	fn()
+}
+
+// deferAXTools strips "anthropic/alwaysLoad" from ax_* tools in tools/list
+// responses so all live-window accessibility tools stay deferred until needed.
+func (st *state) deferAXTools(next mcp.MethodHandler) mcp.MethodHandler {
+	return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+		res, err := next(ctx, method, req)
+		if err != nil || method != "tools/list" {
+			return res, err
+		}
+		ltr, ok := res.(*mcp.ListToolsResult)
+		if !ok {
+			return res, nil
+		}
+		for i, t := range ltr.Tools {
+			if !strings.HasPrefix(t.Name, "ax_") || len(t.Meta) == 0 {
+				continue
+			}
+			if _, has := t.Meta["anthropic/alwaysLoad"]; !has {
+				continue
+			}
+			cp := *t
+			if len(t.Meta) == 1 {
+				cp.Meta = nil
+			} else {
+				cloned := make(mcp.Meta, len(t.Meta)-1)
+				for k, v := range t.Meta {
+					if k != "anthropic/alwaysLoad" {
+						cloned[k] = v
+					}
+				}
+				cp.Meta = cloned
+			}
+			ltr.Tools[i] = &cp
+		}
+		return res, nil
+	}
 }
 
 func (st *state) resolveBundle(files, depFiles []string, jobs int, needsInProcess bool) (res *compiledBundle, compileMS int64, cached bool, err error) {
