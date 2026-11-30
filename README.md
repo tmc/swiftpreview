@@ -2,10 +2,16 @@
 
 `swiftpreview` compiles and renders unmodified SwiftUI `#Preview` files directly on macOS (`darwin/arm64`) without Xcode or cgo. It provides both a CLI and a Model Context Protocol (MCP) server for rapid agentic SwiftUI and Swift Charts iteration.
 
-## Install / Build
+## Requirements
+
+macOS on Apple silicon with the Swift toolchain (Xcode or the Command Line
+Tools): `swiftpreview` drives `swiftc` to compile previews, then loads and
+hosts them from Go.
+
+## Install
 
 ```sh
-CGO_ENABLED=0 go build -o swiftpreview .
+go install github.com/tmc/swiftpreview@latest
 ```
 
 ## CLI Usage
@@ -16,24 +22,24 @@ swiftpreview mcp
 
 # Run the MCP server with a live interactive macOS preview window synced to MCP edits
 # (also registers ax_* accessibility tools for driving the window; -ax=false omits them)
-swiftpreview mcp -window examples/charts/WeatherAndStocksCharts.swift
+swiftpreview mcp -window Card.swift
 
 # Open the live interactive macOS preview window directly (auto-reloads on save, preserves @State)
-swiftpreview show examples/charts/WeatherAndStocksCharts.swift
+swiftpreview show Card.swift
 
 # Open the live multi-agent swarm gallery (Live SwiftUI / Snapshot toggle, ghost cursors, Agents & Annotations sidebar)
 swiftpreview gallery
 
 # Discover all #Preview blocks in one or more Swift files
-swiftpreview list examples/charts/*.swift
-swiftpreview list -json examples/charts/*.swift
+swiftpreview list *.swift
+swiftpreview list -json *.swift
 
 # Render all #Preview blocks to PNGs (defaults to hosting renderer with Display-P3; -inline prints inline images in iTerm2/Kitty)
-swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark examples/charts/*.swift
-swiftpreview render -inline examples/charts/WeatherAndStocksCharts.swift
+swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark *.swift
+swiftpreview render -inline Card.swift
 
 # Run declarative visual QA tests (// swiftpreview:assert, variants, audit, golden diffs)
-swiftpreview test -json examples/charts/
+swiftpreview test -json .
 
 # Render a single #Preview auto-fitted to its intrinsic size with cached shared deps and textual trees
 swiftpreview render -name "Primary Card" -fit -accessibility-tree -view-hierarchy -out-file /tmp/card.png -dep DesignTokens.swift -jobs 4 -json Card.swift
@@ -119,4 +125,16 @@ The go-sdk rejects methods it does not know, so `skills/list` and `skills/get` a
 
 ## Examples
 
-See `examples/charts` for SwiftUI + Swift Charts `#Preview` examples that can be listed and rendered directly with `swiftpreview`.
+Examples live on their own branches, each built on the current core:
+
+| Branch | Contents |
+| --- | --- |
+| `example/charts` | Swift Charts previews: product charts, API limits, generative and simulation charts |
+| `example/agentui` | SwiftUI ports of the shadcn/ui AI Elements, and an agent session built from them |
+| `example/showcase` | Animated Canvas and TimelineView previews |
+| `example/benchstat` | benchstat output and an agent trajectory rendered as previews |
+
+```sh
+git checkout example/charts
+swiftpreview list examples/charts/*.swift
+```
