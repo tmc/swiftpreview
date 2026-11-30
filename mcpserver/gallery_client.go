@@ -106,23 +106,26 @@ func (st *state) gallerySocketPath(explicitTile string) string {
 	if s := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); s != "" {
 		return s
 	}
+	// Only a gallery serves tiles and cursors. Never fall back to a preview
+	// window's ctl socket: it rejects tile_upsert, so publishing would fail
+	// silently for the whole session.
 	gallerySock := filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
 	if _, err := os.Stat(gallerySock); err == nil {
 		return gallerySock
-	}
-	if strings.TrimSpace(explicitTile) != "" {
-		return filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock")
 	}
 	return ""
 }
 
 func sendGalleryCtl(sock string, req galleryCtlReq) bool {
-	conn, err := net.DialTimeout("unix", sock, 250*time.Millisecond)
+	// Generous timeouts: on a machine saturated by swift-frontend jobs the
+	// gallery can take seconds to answer, and a short deadline reported
+	// failure for upserts that had landed.
+	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(1 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return false

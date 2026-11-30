@@ -81,9 +81,24 @@ func latestGallerySocketPath() string {
 	return filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
 }
 
-// defaultGallerySocket resolves the gallery ctl socket path, checking
-// SWIFTPREVIEW_GALLERY first, then the dedicated gallery symlink, and finally
-// falling back to the latest generic ctl socket.
+// gallerySocket resolves the socket of the running gallery for tile and
+// cursor commands, checking SWIFTPREVIEW_GALLERY and then the gallery
+// symlink. Unlike defaultGallerySocket it never falls back to a preview
+// window's socket, which cannot serve tiles.
+func gallerySocket() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); env != "" {
+		return env, nil
+	}
+	p := latestGallerySocketPath()
+	if _, err := os.Stat(p); err != nil {
+		return "", errors.New("ctl: no running swiftpreview gallery (start one with swiftpreview gallery, or set SWIFTPREVIEW_GALLERY)")
+	}
+	return p, nil
+}
+
+// defaultGallerySocket resolves the ctl socket for annotation commands,
+// checking SWIFTPREVIEW_GALLERY first, then the dedicated gallery symlink,
+// and finally falling back to the latest generic ctl socket.
 func defaultGallerySocket() string {
 	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); env != "" {
 		return env
@@ -427,7 +442,10 @@ func sendCtlRequest(socketPath string, req ctlRequest) (ctlResponse, error) {
 
 func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
 	if socketPath == "" {
-		socketPath = defaultGallerySocket()
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
 	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tile_upsert",
@@ -437,7 +455,10 @@ func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
 
 func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
 	if socketPath == "" {
-		socketPath = defaultGallerySocket()
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
 	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tile_remove",
@@ -447,7 +468,10 @@ func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
 
 func ctlTiles(socketPath string) (ctlResponse, error) {
 	if socketPath == "" {
-		socketPath = defaultGallerySocket()
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
 	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tiles",
@@ -484,7 +508,10 @@ func ctlClearAnnotations(socketPath string) (ctlResponse, error) {
 
 func ctlCursorUpdate(socketPath string, c GhostCursor) (ctlResponse, error) {
 	if socketPath == "" {
-		socketPath = defaultGallerySocket()
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
 	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "cursor_update",
@@ -494,7 +521,10 @@ func ctlCursorUpdate(socketPath string, c GhostCursor) (ctlResponse, error) {
 
 func ctlCursors(socketPath string) (ctlResponse, error) {
 	if socketPath == "" {
-		socketPath = defaultGallerySocket()
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
 	}
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "cursors",

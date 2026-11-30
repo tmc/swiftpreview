@@ -449,6 +449,14 @@ func TestCtlGalleryCursorsAndLatestGallerySocket(t *testing.T) {
 	if got := defaultGallerySocket(); got != latestCtlSocketPath() {
 		t.Fatalf("defaultGallerySocket() fallback = %q, want %q", got, latestCtlSocketPath())
 	}
+
+	// Tile and cursor commands must not fall back to a preview window socket.
+	if _, err := ctlTileUpsert("", GalleryTile{TileID: "t"}); err == nil || !strings.Contains(err.Error(), "no running swiftpreview gallery") {
+		t.Fatalf("ctlTileUpsert without gallery: err = %v, want no running gallery", err)
+	}
+	if _, err := ctlCursorUpdate("", GhostCursor{AgentID: "a", TileID: "t"}); err == nil || !strings.Contains(err.Error(), "no running swiftpreview gallery") {
+		t.Fatalf("ctlCursorUpdate without gallery: err = %v, want no running gallery", err)
+	}
 }
 
 func TestParseCtlCursorArgs(t *testing.T) {
