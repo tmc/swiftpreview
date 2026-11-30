@@ -54,6 +54,13 @@ type liveWindow struct {
 	reloading     atomic.Bool
 	pendingReload atomic.Bool
 
+	// statusMu guards a lock-free-from-main-thread snapshot for ctlStatus().
+	statusMu     sync.RWMutex
+	snapSelected int
+	snapDark     bool
+	snapFiles    []string
+	snapPreviews []ctlPreviewInfo
+
 	bundle       *ui.State[*preview.Bundle]
 	selected     *ui.State[int]
 	darkMode     *ui.State[bool]
@@ -76,6 +83,8 @@ func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindo
 	return &liveWindow{
 		files:        files,
 		cacheDir:     cacheDir,
+		snapDark:     dark,
+		snapFiles:    append([]string(nil), files...),
 		bundle:       ui.NewState[*preview.Bundle](nil),
 		selected:     ui.NewState(0),
 		darkMode:     ui.NewState(dark),
@@ -89,6 +98,39 @@ func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindo
 		selRect:      ui.NewState([4]float64{}),
 		annotateNote: ui.NewState(""),
 	}
+}
+
+func (w *liveWindow) syncBundleSnapshot(b *preview.Bundle) {
+	var infos []ctlPreviewInfo
+	if b != nil {
+		entries := b.Entries()
+		infos = make([]ctlPreviewInfo, 0, len(entries))
+		for i, e := range entries {
+			infos = append(infos, ctlPreviewInfo{
+				Index:    i,
+				Name:     e.Name,
+				Location: e.Location(),
+			})
+		}
+	}
+	w.statusMu.Lock()
+	w.snapPreviews = infos
+	if len(infos) > 0 && (w.snapSelected < 0 || w.snapSelected >= len(infos)) {
+		w.snapSelected = 0
+	}
+	w.statusMu.Unlock()
+}
+
+func (w *liveWindow) setSelectedSnapshot(idx int) {
+	w.statusMu.Lock()
+	w.snapSelected = idx
+	w.statusMu.Unlock()
+}
+
+func (w *liveWindow) setDarkSnapshot(dark bool) {
+	w.statusMu.Lock()
+	w.snapDark = dark
+	w.statusMu.Unlock()
 }
 
 func animateWindowState(anim ui.Animation, update func()) {
@@ -119,6 +161,9 @@ func (w *liveWindow) ShowBundle(b *preview.Bundle, index int, dark bool) (bool, 
 	if index < 0 || index >= len(entries) {
 		index = 0
 	}
+	w.syncBundleSnapshot(b)
+	w.setSelectedSnapshot(index)
+	w.setDarkSnapshot(dark)
 	seq := w.reloadSeq.Add(1)
 
 	animateWindowState(ui.EaseInOutAnimation(0.18), func() {
@@ -217,6 +262,9 @@ func (w *liveWindow) reload() error {
 	w.mu.Unlock()
 
 	entries := b.Entries()
+	if !hotPatched {
+		w.syncBundleSnapshot(b)
+	}
 	showUpdated := seq > 1
 	animateWindowState(ui.EaseInOutAnimation(0.18), func() {
 		if !hotPatched {
@@ -371,28 +419,23 @@ func (w *liveWindow) ctlClearAnnotations() (ctlResponse, error) {
 }
 
 func (w *liveWindow) ctlStatus() ctlResponse {
-	b := w.bundle.Peek()
-	sel := w.selected.Peek()
-	dark := w.darkMode.Peek()
+	w.statusMu.RLock()
+	sel := w.snapSelected
+	dark := w.snapDark
+	files := append([]string(nil), w.snapFiles...)
+	previews := make([]ctlPreviewInfo, len(w.snapPreviews))
+	copy(previews, w.snapPreviews)
+	w.statusMu.RUnlock()
 
 	resp := ctlResponse{
 		PID:           os.Getpid(),
 		SelectedIndex: sel,
 		DarkMode:      dark,
+		Files:         files,
+		Previews:      previews,
 	}
-	if b != nil {
-		entries := b.Entries()
-		resp.Previews = make([]ctlPreviewInfo, 0, len(entries))
-		for i, e := range entries {
-			resp.Previews = append(resp.Previews, ctlPreviewInfo{
-				Index:    i,
-				Name:     e.Name,
-				Location: e.Location(),
-			})
-		}
-		if sel >= 0 && sel < len(entries) {
-			resp.SelectedName = entries[sel].Name
-		}
+	if sel >= 0 && sel < len(previews) {
+		resp.SelectedName = previews[sel].Name
 	}
 	return resp
 }
@@ -421,6 +464,7 @@ func (w *liveWindow) ctlSelect(arg string) (ctlResponse, error) {
 		}
 	}
 
+	w.setSelectedSnapshot(idx)
 	animateWindowState(ui.EaseInOutAnimation(0.15), func() {
 		w.selected.Set(idx)
 	})
@@ -440,6 +484,7 @@ func (w *liveWindow) ctlScheme(arg string) (ctlResponse, error) {
 	default:
 		return ctlResponse{}, fmt.Errorf("invalid scheme %q (must be dark or light)", arg)
 	}
+	w.setDarkSnapshot(dark)
 	animateWindowState(ui.EaseInOutAnimation(0.15), func() {
 		w.darkMode.Set(dark)
 	})
@@ -520,6 +565,8 @@ func (w *liveWindow) view() ui.View {
 	b := w.bundle.Get()
 	sel := w.selected.Get()
 	dark := w.darkMode.Get()
+	w.setSelectedSnapshot(sel)
+	w.setDarkSnapshot(dark)
 	isWatching := w.watching.Get()
 	reloading := w.isReloading.Get()
 	updated := w.justUpdated.Get()
@@ -565,7 +612,10 @@ func (w *liveWindow) view() ui.View {
 			row = row.BackgroundColor(ui.ColorBlue.Opacity(0.28)).CornerRadius(8)
 		}
 		sidebarListRows = append(sidebarListRows,
-			ui.ButtonView(row, func() { w.selected.Set(idx) }).
+			ui.ButtonView(row, func() {
+				w.setSelectedSnapshot(idx)
+				w.selected.Set(idx)
+			}).
 				ButtonStyle(ui.ButtonStylePlain),
 		)
 	}
@@ -669,6 +719,7 @@ func (w *liveWindow) view() ui.View {
 		annotateToggle,
 		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
 			nextDark := !w.darkMode.Peek()
+			w.setDarkSnapshot(nextDark)
 			w.darkMode.Set(nextDark)
 			applyAppAppearance(nextDark)
 		}).

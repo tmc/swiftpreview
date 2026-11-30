@@ -4,6 +4,8 @@ package main
 
 import (
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -25,7 +27,32 @@ import (
 	"github.com/tmc/swiftui/preview"
 )
 
-const defaultCursorTTL = 15 * time.Second
+const (
+	defaultCursorTTL = 15 * time.Second
+	maxAgentIDLen    = 64
+)
+
+// validateAgentID checks that an agent_id is safe and well-formed:
+// 1..64 characters from [A-Za-z0-9._:-].
+func validateAgentID(id string) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return errors.New("agent_id is required")
+	}
+	if len(id) > maxAgentIDLen {
+		return fmt.Errorf("agent_id %q exceeds %d characters", id, maxAgentIDLen)
+	}
+	for _, r := range id {
+		ok := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '.' || r == '_' || r == '-' || r == ':'
+		if !ok {
+			return fmt.Errorf("invalid agent_id %q (allowed: letters, digits, '.', '_', '-', ':')", id)
+		}
+	}
+	return nil
+}
 
 // GhostCursor represents a live multiplayer agent cursor overlaid on a gallery tile.
 type GhostCursor struct {
@@ -137,22 +164,46 @@ func cloneTile(t GalleryTile) GalleryTile {
 	return t
 }
 
+// normalizeTileCounts computes pass/err assertion counts at publish time when
+// the caller only populated ErrorSummary or a rendered PNG/dylib without
+// explicit assertion counters.
+func normalizeTileCounts(t *GalleryTile) {
+	if strings.TrimSpace(t.ErrorSummary) != "" && t.AssertionsFailed == 0 {
+		t.AssertionsFailed = 1
+		return
+	}
+	if !t.hasError() && t.AssertionsPassed == 0 {
+		if strings.TrimSpace(t.PNGPath) != "" || strings.TrimSpace(t.DylibPath) != "" || t.RenderMS > 0 {
+			t.AssertionsPassed = 1
+		}
+	}
+}
+
 type galleryWindow struct {
-	mu          sync.RWMutex
-	tiles       map[string]GalleryTile
-	order       []string
-	cursors     map[string]GhostCursor
-	cursorTTL   time.Duration
-	annotations *annotationStore
-	lastImgRect [4]float64
-	refreshCh   chan struct{}
-	bundles     map[string]*preview.Bundle
-	bundleErrs  map[string]error
+	mu               sync.RWMutex
+	tiles            map[string]GalleryTile
+	order            []string
+	changedTiles     map[string]time.Time
+	cursors          map[string]GhostCursor
+	cursorTTL        time.Duration
+	annotations      *annotationStore
+	tilesPersistPath string
+	lastImgRect      [4]float64
+	refreshCh        chan struct{}
+	bundles          map[string]*preview.Bundle
+	bundleErrs       map[string]error
+	bundleLoading    map[string]bool
+	dylibLoader      func(string) (*preview.Bundle, error)
+
+	// Cached snapshots read by ctlStatus() without hopping to the macOS main thread.
+	snapFocused string
+	snapDark    bool
 
 	revision     *ui.State[int64]
 	darkMode     *ui.State[bool]
 	liveMode     *ui.State[bool]
 	filter       *ui.State[string]
+	agentFilter  *ui.State[string]
 	focusedTile  *ui.State[string]
 	annotateMode *ui.State[bool]
 	showSidebar  *ui.State[bool]
@@ -163,27 +214,211 @@ type galleryWindow struct {
 
 func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 	return &galleryWindow{
-		tiles:        make(map[string]GalleryTile),
-		cursors:      make(map[string]GhostCursor),
-		cursorTTL:    defaultCursorTTL,
-		annotations:  newAnnotationStore(persistPath),
-		bundles:      make(map[string]*preview.Bundle),
-		bundleErrs:   make(map[string]error),
-		revision:     ui.NewState[int64](0),
-		darkMode:     ui.NewState(dark),
-		liveMode:     ui.NewState(true),
-		filter:       ui.NewState("all"),
-		focusedTile:  ui.NewState(""),
-		annotateMode: ui.NewState(false),
-		showSidebar:  ui.NewState(true),
-		selRect:      ui.NewState([4]float64{}),
-		annotateNote: ui.NewState(""),
-		status:       ui.NewState(""),
+		tiles:         make(map[string]GalleryTile),
+		changedTiles:  make(map[string]time.Time),
+		cursors:       make(map[string]GhostCursor),
+		cursorTTL:     defaultCursorTTL,
+		annotations:   newAnnotationStore(persistPath),
+		bundles:       make(map[string]*preview.Bundle),
+		bundleErrs:    make(map[string]error),
+		bundleLoading: make(map[string]bool),
+		dylibLoader:   preview.LoadDylib,
+		snapDark:      dark,
+		revision:      ui.NewState[int64](0),
+		darkMode:      ui.NewState(dark),
+		liveMode:      ui.NewState(true),
+		filter:        ui.NewState("all"),
+		agentFilter:   ui.NewState(""),
+		focusedTile:   ui.NewState(""),
+		annotateMode:  ui.NewState(false),
+		showSidebar:   ui.NewState(true),
+		selRect:       ui.NewState([4]float64{}),
+		annotateNote:  ui.NewState(""),
+		status:        ui.NewState(""),
 	}
 }
 
-// loadLiveEntry loads and caches the compiled preview bundle for t.DylibPath
-// and returns the matching *preview.Entry for live interactive SwiftUI mounting.
+func (g *galleryWindow) setFocusedTile(id string) {
+	g.mu.Lock()
+	g.snapFocused = id
+	if id != "" {
+		delete(g.changedTiles, id)
+	}
+	g.mu.Unlock()
+	g.focusedTile.Set(id)
+}
+
+func (g *galleryWindow) setDarkMode(dark bool) {
+	g.mu.Lock()
+	g.snapDark = dark
+	g.mu.Unlock()
+	g.darkMode.Set(dark)
+}
+
+func (g *galleryWindow) darkModeSnapshot() bool {
+	g.mu.RLock()
+	dark := g.snapDark
+	g.mu.RUnlock()
+	return dark
+}
+
+func (g *galleryWindow) isTileChanged(tileID string) bool {
+	g.mu.RLock()
+	_, ok := g.changedTiles[tileID]
+	g.mu.RUnlock()
+	return ok
+}
+
+// SetStateDir configures persistent storage for gallery tiles (tiles.json) and
+// annotations in dir, and reloads any previously saved tiles.
+func (g *galleryWindow) SetStateDir(dir string) error {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("gallery: create state dir %s: %w", dir, err)
+	}
+	g.mu.Lock()
+	g.tilesPersistPath = filepath.Join(dir, "tiles.json")
+	g.mu.Unlock()
+	return g.LoadPersistedTiles()
+}
+
+// LoadPersistedTiles reloads saved tiles from tilesPersistPath if present.
+func (g *galleryWindow) LoadPersistedTiles() error {
+	g.mu.RLock()
+	path := g.tilesPersistPath
+	g.mu.RUnlock()
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("gallery: read state %s: %w", path, err)
+	}
+	var tiles []GalleryTile
+	if err := json.Unmarshal(data, &tiles); err != nil {
+		return fmt.Errorf("gallery: decode state %s: %w", path, err)
+	}
+	g.mu.Lock()
+	for _, tile := range tiles {
+		tile.TileID = strings.TrimSpace(tile.TileID)
+		if tile.TileID == "" {
+			continue
+		}
+		normalizeTileCounts(&tile)
+		if _, exists := g.tiles[tile.TileID]; !exists {
+			g.order = append(g.order, tile.TileID)
+		}
+		g.tiles[tile.TileID] = cloneTile(tile)
+	}
+	g.mu.Unlock()
+	if len(tiles) > 0 {
+		g.notifyRefresh()
+	}
+	return nil
+}
+
+func (g *galleryWindow) savePersistedTiles() error {
+	g.mu.RLock()
+	path := g.tilesPersistPath
+	g.mu.RUnlock()
+	if path == "" {
+		return nil
+	}
+	tiles := g.Tiles()
+	data, err := json.MarshalIndent(tiles, "", "  ")
+	if err != nil {
+		return fmt.Errorf("gallery: encode tiles state: %w", err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("gallery: mkdir state dir: %w", err)
+	}
+	tmp, err := os.CreateTemp(dir, "tiles-*.json.tmp")
+	if err != nil {
+		return fmt.Errorf("gallery: create temp state file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gallery: write temp state file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gallery: sync temp state file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gallery: close temp state file: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("gallery: rename state file: %w", err)
+	}
+	return nil
+}
+
+// preloadDylibAsync loads a compiled preview dylib off the macOS main thread,
+// caches it in g.bundles (or records the error in g.bundleErrs), and triggers
+// a UI refresh once ready so mounting live tiles never stalls the UI.
+func (g *galleryWindow) preloadDylibAsync(dylib string) {
+	dylib = strings.TrimSpace(dylib)
+	if dylib == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.bundles == nil {
+		g.bundles = make(map[string]*preview.Bundle)
+	}
+	if g.bundleErrs == nil {
+		g.bundleErrs = make(map[string]error)
+	}
+	if g.bundleLoading == nil {
+		g.bundleLoading = make(map[string]bool)
+	}
+	if _, ok := g.bundles[dylib]; ok {
+		g.mu.Unlock()
+		return
+	}
+	if _, failed := g.bundleErrs[dylib]; failed {
+		g.mu.Unlock()
+		return
+	}
+	if g.bundleLoading[dylib] {
+		g.mu.Unlock()
+		return
+	}
+	g.bundleLoading[dylib] = true
+	loader := g.dylibLoader
+	if loader == nil {
+		loader = preview.LoadDylib
+	}
+	g.mu.Unlock()
+
+	go func() {
+		b, err := loader(dylib)
+		g.mu.Lock()
+		delete(g.bundleLoading, dylib)
+		if err != nil {
+			g.bundleErrs[dylib] = err
+		} else {
+			g.bundles[dylib] = b
+		}
+		g.mu.Unlock()
+		g.notifyRefresh()
+	}()
+}
+
+// loadLiveEntry returns the cached *preview.Entry for t.DylibPath without
+// blocking the caller. If the dylib is not yet loaded, it starts an async
+// background load and returns (nil, false) until the refresh fires.
 func (g *galleryWindow) loadLiveEntry(t GalleryTile) (*preview.Entry, bool) {
 	dylib := strings.TrimSpace(t.DylibPath)
 	if dylib == "" {
@@ -199,22 +434,8 @@ func (g *galleryWindow) loadLiveEntry(t GalleryTile) (*preview.Entry, bool) {
 		return nil, false
 	}
 	if !ok {
-		b, err := preview.LoadDylib(dylib)
-		g.mu.Lock()
-		if g.bundles == nil {
-			g.bundles = make(map[string]*preview.Bundle)
-		}
-		if g.bundleErrs == nil {
-			g.bundleErrs = make(map[string]error)
-		}
-		if err != nil {
-			g.bundleErrs[dylib] = err
-			g.mu.Unlock()
-			return nil, false
-		}
-		g.bundles[dylib] = b
-		bundle = b
-		g.mu.Unlock()
+		g.preloadDylibAsync(dylib)
+		return nil, false
 	}
 
 	entries := bundle.Entries()
@@ -260,8 +481,8 @@ func (g *galleryWindow) notifyRefresh() {
 // gallery revision so the overlay refreshes.
 func (g *galleryWindow) UpdateCursor(c GhostCursor) error {
 	c.AgentID = strings.TrimSpace(c.AgentID)
-	if c.AgentID == "" {
-		return fmt.Errorf("gallery: agent_id is required")
+	if err := validateAgentID(c.AgentID); err != nil {
+		return fmt.Errorf("gallery: %w", err)
 	}
 	c.TileID = strings.TrimSpace(c.TileID)
 	c.Action = strings.TrimSpace(c.Action)
@@ -291,6 +512,26 @@ func (g *galleryWindow) UpdateCursor(c GhostCursor) error {
 
 	g.notifyRefresh()
 	return nil
+}
+
+// ClearCursors removes the ghost cursor for agentID, or all cursors if agentID
+// is empty. It returns the number of cursors removed.
+func (g *galleryWindow) ClearCursors(agentID string) int {
+	agentID = strings.TrimSpace(agentID)
+	g.mu.Lock()
+	removed := 0
+	if agentID == "" {
+		removed = len(g.cursors)
+		g.cursors = make(map[string]GhostCursor)
+	} else if _, ok := g.cursors[agentID]; ok {
+		delete(g.cursors, agentID)
+		removed = 1
+	}
+	g.mu.Unlock()
+	if removed > 0 {
+		g.notifyRefresh()
+	}
+	return removed
 }
 
 func (g *galleryWindow) effectiveCursorTTL() time.Duration {
@@ -350,25 +591,94 @@ func (g *galleryWindow) ActiveCursors(tileID string, now time.Time) []GhostCurso
 	return out
 }
 
-// UpsertTile inserts or updates a tile in the gallery and triggers a UI refresh.
-func (g *galleryWindow) UpsertTile(tile GalleryTile) error {
+func (g *galleryWindow) upsertTile(tile GalleryTile) (string, error) {
 	tile.TileID = strings.TrimSpace(tile.TileID)
 	if tile.TileID == "" {
-		return fmt.Errorf("gallery: tile_id is required")
+		return "", fmt.Errorf("gallery: tile_id is required")
+	}
+	tile.AgentID = strings.TrimSpace(tile.AgentID)
+	if tile.AgentID != "" {
+		if err := validateAgentID(tile.AgentID); err != nil {
+			return "", fmt.Errorf("gallery: %w", err)
+		}
 	}
 	if tile.UpdatedAt.IsZero() {
 		tile.UpdatedAt = time.Now().UTC()
 	}
+	normalizeTileCounts(&tile)
 
 	g.mu.Lock()
-	if _, exists := g.tiles[tile.TileID]; !exists {
+	action := "inserted"
+	if _, exists := g.tiles[tile.TileID]; exists {
+		action = "updated"
+		if g.changedTiles == nil {
+			g.changedTiles = make(map[string]time.Time)
+		}
+		g.changedTiles[tile.TileID] = tile.UpdatedAt
+	} else {
 		g.order = append(g.order, tile.TileID)
 	}
 	g.tiles[tile.TileID] = cloneTile(tile)
 	g.mu.Unlock()
 
+	if err := g.savePersistedTiles(); err != nil {
+		log.Printf("swiftpreview gallery: persist tiles: %v", err)
+	}
 	g.notifyRefresh()
-	return nil
+	return action, nil
+}
+
+// UpsertTile inserts or updates a tile in the gallery and triggers a UI refresh.
+func (g *galleryWindow) UpsertTile(tile GalleryTile) error {
+	_, err := g.upsertTile(tile)
+	return err
+}
+
+// UpsertTilesBatch inserts or updates multiple tiles in one batch, persisting
+// once and triggering a single UI refresh.
+func (g *galleryWindow) UpsertTilesBatch(tiles []GalleryTile) (int, error) {
+	if len(tiles) == 0 {
+		return 0, nil
+	}
+	now := time.Now().UTC()
+	prepared := make([]GalleryTile, 0, len(tiles))
+	for i, tile := range tiles {
+		tile.TileID = strings.TrimSpace(tile.TileID)
+		if tile.TileID == "" {
+			return 0, fmt.Errorf("gallery: tile %d: tile_id is required", i)
+		}
+		tile.AgentID = strings.TrimSpace(tile.AgentID)
+		if tile.AgentID != "" {
+			if err := validateAgentID(tile.AgentID); err != nil {
+				return 0, fmt.Errorf("gallery: tile %d: %w", i, err)
+			}
+		}
+		if tile.UpdatedAt.IsZero() {
+			tile.UpdatedAt = now
+		}
+		normalizeTileCounts(&tile)
+		prepared = append(prepared, cloneTile(tile))
+	}
+
+	g.mu.Lock()
+	if g.changedTiles == nil {
+		g.changedTiles = make(map[string]time.Time)
+	}
+	for _, tile := range prepared {
+		if _, exists := g.tiles[tile.TileID]; exists {
+			g.changedTiles[tile.TileID] = tile.UpdatedAt
+		} else {
+			g.order = append(g.order, tile.TileID)
+		}
+		g.tiles[tile.TileID] = tile
+	}
+	g.mu.Unlock()
+
+	if err := g.savePersistedTiles(); err != nil {
+		log.Printf("swiftpreview gallery: persist tiles: %v", err)
+	}
+	g.notifyRefresh()
+	return len(prepared), nil
 }
 
 // RemoveTile deletes the tile with the given ID. It returns true if removed.
@@ -383,19 +693,67 @@ func (g *galleryWindow) RemoveTile(id string) bool {
 		return false
 	}
 	delete(g.tiles, id)
+	delete(g.changedTiles, id)
 	for i, oid := range g.order {
 		if oid == id {
 			g.order = append(g.order[:i], g.order[i+1:]...)
 			break
 		}
 	}
+	clearFocus := g.snapFocused == id
+	if clearFocus {
+		g.snapFocused = ""
+	}
 	g.mu.Unlock()
 
-	if g.focusedTile.Peek() == id {
+	if clearFocus || g.focusedTile.Peek() == id {
 		g.focusedTile.Set("")
 	}
-	g.revision.Update(func(v int64) int64 { return v + 1 })
+	if err := g.savePersistedTiles(); err != nil {
+		log.Printf("swiftpreview gallery: persist tiles: %v", err)
+	}
+	g.notifyRefresh()
 	return true
+}
+
+// RemoveTilesByPrefix deletes every tile whose TileID starts with prefix and
+// returns the removed tile IDs in insertion order.
+func (g *galleryWindow) RemoveTilesByPrefix(prefix string) []string {
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return nil
+	}
+	g.mu.Lock()
+	var removed []string
+	kept := make([]string, 0, len(g.order))
+	clearFocus := false
+	for _, id := range g.order {
+		if strings.HasPrefix(id, prefix) {
+			delete(g.tiles, id)
+			delete(g.changedTiles, id)
+			removed = append(removed, id)
+			if g.snapFocused == id {
+				g.snapFocused = ""
+				clearFocus = true
+			}
+		} else {
+			kept = append(kept, id)
+		}
+	}
+	g.order = kept
+	g.mu.Unlock()
+
+	if len(removed) == 0 {
+		return nil
+	}
+	if clearFocus || strings.HasPrefix(g.focusedTile.Peek(), prefix) {
+		g.focusedTile.Set("")
+	}
+	if err := g.savePersistedTiles(); err != nil {
+		log.Printf("swiftpreview gallery: persist tiles: %v", err)
+	}
+	g.notifyRefresh()
+	return removed
 }
 
 // Tiles returns a snapshot of all tiles in insertion order.
@@ -457,9 +815,25 @@ func (g *galleryWindow) filterTiles(tiles []GalleryTile, mode string) []GalleryT
 			}
 		}
 		return out
+	case "changed":
+		out := make([]GalleryTile, 0, len(tiles))
+		for _, t := range tiles {
+			if g.isTileChanged(t.TileID) {
+				out = append(out, t)
+			}
+		}
+		return out
 	default:
 		return tiles
 	}
+}
+
+func (g *galleryWindow) filterTilesByAgent(tiles []GalleryTile, agent string) []GalleryTile {
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		return tiles
+	}
+	return filterGalleryTiles(tiles, tileFilter{Agent: agent})
 }
 
 func (g *galleryWindow) submitAnnotation() {
@@ -536,23 +910,40 @@ func (g *galleryWindow) clearSelection() {
 	g.annotateNote.Set("")
 }
 
-// ctlTarget, ctlTileTarget, ctlAnnotationTarget, and ctlCursorTarget implementations.
+// ctlTarget, ctlTileTarget, ctlBatchTileTarget, ctlAnnotationTarget, and ctlCursorTarget implementations.
 
 func (g *galleryWindow) ctlStatus() ctlResponse {
 	tiles := g.Tiles()
-	focused := g.focusedTile.Peek()
+	g.mu.RLock()
+	focused := g.snapFocused
+	dark := g.snapDark
+	g.mu.RUnlock()
+
 	selIdx := -1
+	seenFiles := make(map[string]bool)
+	var files []string
+	previews := make([]ctlPreviewInfo, 0, len(tiles))
 	for i, t := range tiles {
 		if t.TileID == focused {
 			selIdx = i
-			break
 		}
+		if f := strings.TrimSpace(t.File); f != "" && !seenFiles[f] {
+			seenFiles[f] = true
+			files = append(files, f)
+		}
+		previews = append(previews, ctlPreviewInfo{
+			Index:    i,
+			Name:     t.displayTitle(),
+			Location: t.File,
+		})
 	}
 	return ctlResponse{
 		PID:           os.Getpid(),
 		SelectedIndex: selIdx,
 		SelectedName:  focused,
-		DarkMode:      g.darkMode.Peek(),
+		DarkMode:      dark,
+		Files:         files,
+		Previews:      previews,
 		Tiles:         tiles,
 		Annotations:   g.annotations.List(),
 		Cursors:       g.ActiveCursors("", time.Now().UTC()),
@@ -562,7 +953,7 @@ func (g *galleryWindow) ctlStatus() ctlResponse {
 func (g *galleryWindow) ctlSelect(arg string) (ctlResponse, error) {
 	arg = strings.TrimSpace(arg)
 	if arg == "" || strings.EqualFold(arg, "all") || strings.EqualFold(arg, "grid") {
-		g.focusedTile.Set("")
+		g.setFocusedTile("")
 		return g.ctlStatus(), nil
 	}
 	tiles := g.Tiles()
@@ -570,12 +961,26 @@ func (g *galleryWindow) ctlSelect(arg string) (ctlResponse, error) {
 		if idx < 0 || idx >= len(tiles) {
 			return ctlResponse{}, fmt.Errorf("tile index %d out of range", idx)
 		}
-		g.focusedTile.Set(tiles[idx].TileID)
+		g.setFocusedTile(tiles[idx].TileID)
 		return g.ctlStatus(), nil
 	}
+	// Exact or case-insensitive match on TileID, Component, PreviewName, or displayTitle.
 	for _, t := range tiles {
-		if t.TileID == arg || strings.EqualFold(t.Component, arg) {
-			g.focusedTile.Set(t.TileID)
+		if t.TileID == arg ||
+			strings.EqualFold(t.TileID, arg) ||
+			strings.EqualFold(t.Component, arg) ||
+			strings.EqualFold(t.PreviewName, arg) ||
+			strings.EqualFold(t.displayTitle(), arg) {
+			g.setFocusedTile(t.TileID)
+			return g.ctlStatus(), nil
+		}
+	}
+	// Case-insensitive substring fallback.
+	q := strings.ToLower(arg)
+	for _, t := range tiles {
+		if strings.Contains(strings.ToLower(t.TileID), q) ||
+			strings.Contains(strings.ToLower(t.displayTitle()), q) {
+			g.setFocusedTile(t.TileID)
 			return g.ctlStatus(), nil
 		}
 	}
@@ -592,7 +997,7 @@ func (g *galleryWindow) ctlScheme(arg string) (ctlResponse, error) {
 	default:
 		return ctlResponse{}, fmt.Errorf("invalid scheme %q (must be dark or light)", arg)
 	}
-	g.darkMode.Set(dark)
+	g.setDarkMode(dark)
 	applyAppAppearance(dark)
 	resp := g.ctlStatus()
 	resp.DarkMode = dark
@@ -600,7 +1005,7 @@ func (g *galleryWindow) ctlScheme(arg string) (ctlResponse, error) {
 }
 
 func (g *galleryWindow) ctlReload() (ctlResponse, error) {
-	g.revision.Update(func(v int64) int64 { return v + 1 })
+	g.notifyRefresh()
 	return g.ctlStatus(), nil
 }
 
@@ -612,7 +1017,7 @@ func (g *galleryWindow) ctlScreenshot(outPath string) (ctlResponse, error) {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return ctlResponse{}, fmt.Errorf("create output dir: %w", err)
 	}
-	dark := g.darkMode.Peek()
+	dark := g.darkModeSnapshot()
 	var renderErr error
 	if err := ui.RunOnMain(func() {
 		_, renderErr = ui.RenderHostingPNG(outPath, g.view(), ui.RenderOptions{
@@ -632,10 +1037,30 @@ func (g *galleryWindow) ctlScreenshot(outPath string) (ctlResponse, error) {
 }
 
 func (g *galleryWindow) ctlTileUpsert(tile GalleryTile) (ctlResponse, error) {
-	if err := g.UpsertTile(tile); err != nil {
+	action, err := g.upsertTile(tile)
+	if err != nil {
 		return ctlResponse{}, err
 	}
-	return ctlResponse{OK: true, PID: os.Getpid(), DarkMode: g.darkMode.Peek()}, nil
+	return ctlResponse{
+		OK:         true,
+		PID:        os.Getpid(),
+		DarkMode:   g.darkModeSnapshot(),
+		TileID:     strings.TrimSpace(tile.TileID),
+		TileAction: action,
+	}, nil
+}
+
+func (g *galleryWindow) ctlTileUpsertBatch(tiles []GalleryTile) (ctlResponse, error) {
+	n, err := g.UpsertTilesBatch(tiles)
+	if err != nil {
+		return ctlResponse{}, err
+	}
+	return ctlResponse{
+		OK:            true,
+		PID:           os.Getpid(),
+		DarkMode:      g.darkModeSnapshot(),
+		UpsertedCount: n,
+	}, nil
 }
 
 func (g *galleryWindow) ctlTileRemove(tileID string) (ctlResponse, error) {
@@ -643,6 +1068,14 @@ func (g *galleryWindow) ctlTileRemove(tileID string) (ctlResponse, error) {
 		return ctlResponse{}, fmt.Errorf("tile %q not found", tileID)
 	}
 	return g.ctlStatus(), nil
+}
+
+func (g *galleryWindow) ctlTileRemovePrefix(prefix string) (ctlResponse, error) {
+	removed := g.RemoveTilesByPrefix(prefix)
+	resp := g.ctlStatus()
+	resp.RemovedCount = len(removed)
+	resp.RemovedIDs = removed
+	return resp, nil
 }
 
 func (g *galleryWindow) ctlTiles() ctlResponse {
@@ -692,7 +1125,14 @@ func (g *galleryWindow) ctlCursorUpdate(c GhostCursor) (ctlResponse, error) {
 	if err := g.UpdateCursor(c); err != nil {
 		return ctlResponse{}, err
 	}
-	return ctlResponse{OK: true, PID: os.Getpid(), DarkMode: g.darkMode.Peek()}, nil
+	return ctlResponse{OK: true, PID: os.Getpid(), DarkMode: g.darkModeSnapshot()}, nil
+}
+
+func (g *galleryWindow) ctlCursorClear(agentID string) (ctlResponse, error) {
+	removed := g.ClearCursors(agentID)
+	resp := g.ctlStatus()
+	resp.RemovedCount = removed
+	return resp, nil
 }
 
 func (g *galleryWindow) ctlCursors() ctlResponse {
@@ -918,6 +1358,7 @@ func (g *galleryWindow) view() ui.View {
 	dark := g.darkMode.Get()
 	liveOn := g.liveMode.Get()
 	filterMode := g.filter.Get()
+	agentFilterVal := g.agentFilter.Get()
 	focusedID := g.focusedTile.Get()
 	annotateOn := g.annotateMode.Get()
 	sidebarOn := g.showSidebar.Get()
@@ -926,7 +1367,7 @@ func (g *galleryWindow) view() ui.View {
 
 	allTiles := g.Tiles()
 	total, passing, issues := g.tileCounts(allTiles)
-	visibleTiles := g.filterTiles(allTiles, filterMode)
+	visibleTiles := g.filterTilesByAgent(g.filterTiles(allTiles, filterMode), agentFilterVal)
 	activeCursors := g.ActiveCursors("", time.Now().UTC())
 	annotations := g.annotations.List()
 	cursorsByTile := make(map[string][]GhostCursor, len(activeCursors))
@@ -1058,18 +1499,35 @@ func (g *galleryWindow) view() ui.View {
 		},
 	).ButtonStyle(ui.ButtonStylePlain).Help("Toggle Live SwiftUI rendering vs PNG snapshots")
 
+	filterPills := []ui.Viewable{
+		filterPill("All", "all"),
+		filterPill("Passing", "passing"),
+		filterPill("Issues", "issues"),
+		filterPill("Changed", "changed"),
+	}
+	if agentFilterVal != "" {
+		filterPills = append(filterPills,
+			ui.ButtonView(
+				ui.Text("Agent: "+agentFilterVal+" ×").
+					Font(ui.FontCaption).
+					FontWeight(ui.WeightMedium).
+					ForegroundStyle(ui.ColorBlue).
+					PaddingEdges(ui.EdgeHorizontal, 8).
+					PaddingEdges(ui.EdgeVertical, 4).
+					BackgroundRoundedRect(ui.ColorBlue.Opacity(0.18), 8),
+				func() { g.agentFilter.Set("") },
+			).ButtonStyle(ui.ButtonStylePlain).Help("Clear agent filter"),
+		)
+	}
+
 	toolbarItems = append(toolbarItems,
-		ui.HStack(
-			filterPill("All", "all"),
-			filterPill("Passing", "passing"),
-			filterPill("Issues", "issues"),
-		).Spacing(4),
+		ui.HStack(filterPills...).Spacing(4),
 		liveToggle,
 		annotateToggle,
 		sidebarToggle,
 		ui.ButtonView(ui.ImageSystem(schemeIcon), func() {
-			nextDark := !g.darkMode.Peek()
-			g.darkMode.Set(nextDark)
+			nextDark := !g.darkModeSnapshot()
+			g.setDarkMode(nextDark)
 			applyAppAppearance(nextDark)
 		}).ButtonStyle(ui.ButtonStyleBorderless).Help("Toggle Light / Dark appearance"),
 	)
@@ -1199,6 +1657,18 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 			LineLimit(1),
 		ui.Spacer(),
 	}
+	if g.isTileChanged(t.TileID) {
+		headerItems = append(headerItems,
+			ui.Text("CHANGED").
+				Font(ui.FontCaption2).
+				FontWeight(ui.WeightBold).
+				ForegroundStyle(ui.ColorOrange).
+				PaddingEdges(ui.EdgeHorizontal, 6).
+				PaddingEdges(ui.EdgeVertical, 1).
+				BackgroundRoundedRect(ui.ColorOrange.Opacity(0.16), 5).
+				Help("Tile updated since last inspected"),
+		)
+	}
 	if isLive {
 		headerItems = append(headerItems,
 			ui.Text("LIVE").
@@ -1282,7 +1752,7 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 
 	// Opening a tile never starts annotating; Annotate is an explicit toggle.
 	return ui.ButtonView(card, func() {
-		g.focusedTile.Set(t.TileID)
+		g.setFocusedTile(t.TileID)
 		g.selRect.Set([4]float64{})
 	}).ButtonStyle(ui.ButtonStylePlain)
 }
@@ -1305,7 +1775,7 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, liveOn, annotateOn 
 				ui.Text("Back to Gallery").Font(ui.FontCaption).FontWeight(ui.WeightMedium),
 			).Spacing(4),
 			func() {
-				g.focusedTile.Set("")
+				g.setFocusedTile("")
 				g.selRect.Set([4]float64{})
 			},
 		).ButtonStyle(ui.ButtonStyleBordered),
@@ -1577,8 +2047,14 @@ func (g *galleryWindow) agentsSidebarView(
 
 			if agent.TileID != "" {
 				targetTile := agent.TileID
+				targetAgent := agent.AgentID
 				row = ui.ButtonView(row, func() {
-					g.focusedTile.Set(targetTile)
+					if g.agentFilter.Peek() == targetAgent {
+						g.agentFilter.Set("")
+					} else {
+						g.agentFilter.Set(targetAgent)
+					}
+					g.setFocusedTile(targetTile)
 					g.selRect.Set([4]float64{})
 				}).ButtonStyle(ui.ButtonStylePlain)
 			}
@@ -1642,7 +2118,7 @@ func (g *galleryWindow) agentsSidebarView(
 			if ann.TileID != "" {
 				targetTile := ann.TileID
 				annCard = ui.ButtonView(annCard, func() {
-					g.focusedTile.Set(targetTile)
+					g.setFocusedTile(targetTile)
 					g.annotateMode.Set(true)
 				}).ButtonStyle(ui.ButtonStylePlain)
 			}
@@ -1661,12 +2137,35 @@ func (g *galleryWindow) agentsSidebarView(
 		BackgroundColor(sidebarBg)
 }
 
+func formatGalleryStartupLog(socketPath, name, stateDir string, cursorTTL time.Duration, ctlLog bool) string {
+	nameDesc := name
+	if strings.TrimSpace(nameDesc) == "" {
+		nameDesc = "default (-name off)"
+	}
+	stateDesc := stateDir
+	if strings.TrimSpace(stateDesc) == "" {
+		stateDesc = "off (-state)"
+	}
+	ctlLogDesc := "off"
+	if ctlLog {
+		ctlLogDesc = "on"
+	}
+	return fmt.Sprintf("swiftpreview gallery: listening on %s (name=%s, state=%s, cursor-ttl=%s, ctl-log=%s)",
+		socketPath, nameDesc, stateDesc, cursorTTL, ctlLogDesc)
+}
+
 // runGallery launches the native macOS multi-agent swarm gallery window and
 // starts the ctl Unix socket server so agents can stream live tile updates.
 func runGallery(args []string) error {
 	fs := flag.NewFlagSet("gallery", flag.ContinueOnError)
 	schemeName := fs.String("scheme", "dark", "initial color scheme: dark or light")
 	ctlSocket := fs.String("ctl-socket", "", "Unix socket path for swiftpreview ctl IPC")
+	name := fs.String("name", "", "named gallery (socket $TMPDIR/swiftpreview-gallery-<name>.sock)")
+	stateDir := fs.String("state", "", "directory to persist gallery tiles and annotations across restarts")
+	listOnly := fs.Bool("list", false, "list running gallery sockets and exit")
+	ensure := fs.Bool("ensure", false, "exit 0 immediately if the target gallery socket is already responding")
+	cursorTTL := fs.Duration("cursor-ttl", defaultCursorTTL, "ghost cursor expiry duration")
+	ctlLog := fs.Bool("ctl-log", false, "log ctl requests to stderr (also enabled by SWIFTPREVIEW_CTL_LOG=1)")
 	title := fs.String("title", "swiftpreview gallery", "gallery window title")
 	width := fs.Float64("width", 1160, "initial window width in points")
 	height := fs.Float64("height", 760, "initial window height in points")
@@ -1674,19 +2173,75 @@ func runGallery(args []string) error {
 		return err
 	}
 
+	if *listOnly {
+		live := listGallerySockets()
+		if len(live) == 0 {
+			fmt.Fprintln(stdout, "no running swiftpreview galleries")
+			return nil
+		}
+		for _, g := range live {
+			fmt.Fprintf(stdout, "%s\tpid=%d\t%s\n", g.Name, g.PID, g.Path)
+		}
+		return nil
+	}
+
+	explicitTitle := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "title" {
+			explicitTitle = true
+		}
+	})
+
+	sockPath := strings.TrimSpace(*ctlSocket)
+	galleryName := strings.TrimSpace(*name)
+	if sockPath == "" && galleryName != "" {
+		sockPath = gallerySocketForName(galleryName)
+		if !explicitTitle {
+			*title = "swiftpreview gallery · " + galleryName
+		}
+	}
+
+	if *ensure {
+		probePath := sockPath
+		if probePath == "" {
+			probePath = latestGallerySocketPath()
+		}
+		if resp, err := ctlPing(probePath, 300*time.Millisecond); err == nil && resp.OK {
+			log.Printf("swiftpreview gallery: already running on %s (pid=%d)", probePath, resp.PID)
+			return nil
+		}
+	}
+
 	dark := strings.ToLower(strings.TrimSpace(*schemeName)) != "light"
+	updateLatest := strings.TrimSpace(*ctlSocket) == ""
 	var runErr error
 	ui.Main(func() {
 		preventAppNap("swiftpreview gallery serves ctl requests")
 		applyAppAppearance(dark)
-		win := newGalleryWindow(dark, "")
+		annotationsPath := ""
+		if strings.TrimSpace(*stateDir) != "" {
+			annotationsPath = filepath.Join(strings.TrimSpace(*stateDir), "annotations.json")
+		}
+		win := newGalleryWindow(dark, annotationsPath)
+		if *cursorTTL > 0 {
+			win.cursorTTL = *cursorTTL
+		}
+		if strings.TrimSpace(*stateDir) != "" {
+			if err := win.SetStateDir(*stateDir); err != nil {
+				log.Printf("swiftpreview gallery: load state: %v", err)
+			}
+		}
 		win.enableAsyncRefresh()
 		var ctlSrv *ctlServer
-		if s, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
+		if s, err := startCtlServer(sockPath, updateLatest, win); err != nil {
 			log.Printf("swiftpreview gallery ctl server: %v", err)
 		} else {
+			if *ctlLog {
+				s.SetLogger(log.Printf)
+			}
 			ctlSrv = s
 			defer ctlSrv.Close()
+			log.Print(formatGalleryStartupLog(s.socketPath, galleryName, *stateDir, win.effectiveCursorTTL(), *ctlLog || ctlLogEnabled()))
 		}
 
 		sigCh := make(chan os.Signal, 2)

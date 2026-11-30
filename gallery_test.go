@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -10,9 +11,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tmc/swiftui/preview"
 )
 
 func writeGalleryTestPNG(t *testing.T, path string, w, h int) {
@@ -378,5 +383,201 @@ func TestGalleryConcurrentCursorsAndTiles(t *testing.T) {
 	}
 	if got := len(g.ActiveCursors("", time.Now().UTC())); got != 16 {
 		t.Fatalf("len(ActiveCursors) = %d, want 16", got)
+	}
+}
+
+func TestGalleryStatePersistenceAndReload(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+
+	g1 := newGalleryWindow(true, filepath.Join(stateDir, "annotations.json"))
+	if err := g1.SetStateDir(stateDir); err != nil {
+		t.Fatalf("SetStateDir(1): %v", err)
+	}
+	if err := g1.UpsertTile(GalleryTile{
+		TileID:    "t-1",
+		AgentID:   "worker-a",
+		Component: "First Card",
+		PNGPath:   "/tmp/first.png",
+		RenderMS:  18,
+	}); err != nil {
+		t.Fatalf("UpsertTile(t-1): %v", err)
+	}
+	if err := g1.UpsertTile(GalleryTile{
+		TileID:    "t-2",
+		AgentID:   "worker-b",
+		Component: "Second Card",
+		PNGPath:   "/tmp/second.png",
+		RenderMS:  24,
+	}); err != nil {
+		t.Fatalf("UpsertTile(t-2): %v", err)
+	}
+	if err := g1.UpsertTile(GalleryTile{
+		TileID:       "t-3",
+		AgentID:      "worker-b",
+		Component:    "Broken Card",
+		ErrorSummary: "compile failed",
+	}); err != nil {
+		t.Fatalf("UpsertTile(t-3): %v", err)
+	}
+	if !g1.RemoveTile("t-2") {
+		t.Fatal("RemoveTile(t-2) = false, want true")
+	}
+
+	if _, err := os.Stat(filepath.Join(stateDir, "tiles.json")); err != nil {
+		t.Fatalf("expected tiles.json in state dir: %v", err)
+	}
+
+	// Reload into a fresh galleryWindow and verify exact state & counts.
+	g2 := newGalleryWindow(true, filepath.Join(stateDir, "annotations.json"))
+	if err := g2.SetStateDir(stateDir); err != nil {
+		t.Fatalf("SetStateDir(2): %v", err)
+	}
+	reloaded := g2.Tiles()
+	if len(reloaded) != 2 || reloaded[0].TileID != "t-1" || reloaded[1].TileID != "t-3" {
+		t.Fatalf("unexpected reloaded tiles: %+v", reloaded)
+	}
+	total, passing, issues := g2.tileCounts(reloaded)
+	if total != 2 || passing != 1 || issues != 1 {
+		t.Fatalf("reloaded tileCounts = (%d,%d,%d), want (2,1,1)", total, passing, issues)
+	}
+}
+
+func TestGalleryPublishTimeCountsValidationAndChangedBadge(t *testing.T) {
+	g := newGalleryWindow(true, filepath.Join(t.TempDir(), "ann.json"))
+
+	// D3: publish-time pass/err computation even when caller leaves assertion counts at 0.
+	if err := g.UpsertTile(GalleryTile{
+		TileID:    "clean-render",
+		AgentID:   "render-bot",
+		Component: "CleanView",
+		PNGPath:   "/tmp/clean.png",
+	}); err != nil {
+		t.Fatalf("UpsertTile(clean): %v", err)
+	}
+	if err := g.UpsertTile(GalleryTile{
+		TileID:       "err-render",
+		AgentID:      "render-bot",
+		Component:    "BrokenView",
+		ErrorSummary: "syntax error",
+	}); err != nil {
+		t.Fatalf("UpsertTile(err): %v", err)
+	}
+
+	total, passing, issues := g.tileCounts(g.Tiles())
+	if total != 2 || passing != 1 || issues != 1 {
+		t.Fatalf("tileCounts = (%d,%d,%d), want (2,1,1)", total, passing, issues)
+	}
+
+	// E15: validateAgentID table-driven tests.
+	agentCases := []struct {
+		id      string
+		wantErr bool
+	}{
+		{"worker-1", false},
+		{"agent_a.2:main", false},
+		{"", true},
+		{"has space", true},
+		{"bad/slash", true},
+		{strings.Repeat("a", maxAgentIDLen+1), true},
+	}
+	for _, tc := range agentCases {
+		err := validateAgentID(tc.id)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("validateAgentID(%q) err=%v, wantErr=%v", tc.id, err, tc.wantErr)
+		}
+	}
+	if err := g.UpsertTile(GalleryTile{TileID: "bad-agent-tile", AgentID: "bad agent"}); err == nil {
+		t.Fatal("expected UpsertTile to reject invalid agent_id")
+	}
+
+	// E16: Changed badge tracks updates and clears on focus.
+	if g.isTileChanged("clean-render") {
+		t.Fatal("newly inserted tile should not be marked changed")
+	}
+	if err := g.UpsertTile(GalleryTile{TileID: "clean-render", AgentID: "render-bot", PNGPath: "/tmp/clean2.png"}); err != nil {
+		t.Fatalf("re-upsert clean-render: %v", err)
+	}
+	if !g.isTileChanged("clean-render") {
+		t.Fatal("updated tile should be marked changed")
+	}
+	if got := len(g.filterTiles(g.Tiles(), "changed")); got != 1 {
+		t.Fatalf("filterTiles(changed) = %d, want 1", got)
+	}
+	g.setFocusedTile("clean-render")
+	if g.isTileChanged("clean-render") {
+		t.Fatal("focusing tile should clear changed badge")
+	}
+
+	// E14: startup log mentions default-off modes.
+	msg := formatGalleryStartupLog("/tmp/g.sock", "", "", defaultCursorTTL, false)
+	for _, want := range []string{"-name off", "off (-state)", "ctl-log=off"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("startup log %q missing %q", msg, want)
+		}
+	}
+}
+
+func TestGalleryAsyncDylibLoadOffMainThread(t *testing.T) {
+	g := newGalleryWindow(true, filepath.Join(t.TempDir(), "ann.json"))
+	rev0 := g.revision.Peek()
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	g.dylibLoader = func(path string) (*preview.Bundle, error) {
+		calls.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil, errors.New("simulated load complete")
+	}
+
+	tile := GalleryTile{
+		TileID:    "live-1",
+		DylibPath: "/tmp/fake-live.dylib",
+	}
+
+	// loadLiveEntry MUST return immediately without blocking on dylibLoader.
+	start := time.Now()
+	if _, ok := g.loadLiveEntry(tile); ok {
+		t.Fatal("expected initial loadLiveEntry to return false while loading asynchronously")
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("loadLiveEntry blocked caller for %v", elapsed)
+	}
+
+	// Wait for background goroutine to start; second call must deduplicate.
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("background dylibLoader did not start")
+	}
+	_, _ = g.loadLiveEntry(tile)
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 deduplicated loader call, got %d", calls.Load())
+	}
+
+	close(release)
+
+	// Wait for background load to finish and bump revision.
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if g.revision.Peek() > rev0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if g.revision.Peek() <= rev0 {
+		t.Fatal("expected async dylib load completion to bump revision via notifyRefresh")
+	}
+	g.mu.RLock()
+	_, hasErr := g.bundleErrs[tile.DylibPath]
+	loading := g.bundleLoading[tile.DylibPath]
+	g.mu.RUnlock()
+	if !hasErr || loading {
+		t.Fatalf("unexpected bundle state after load: hasErr=%v loading=%v", hasErr, loading)
 	}
 }

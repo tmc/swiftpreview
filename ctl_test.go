@@ -3,13 +3,17 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type fakeCtlTarget struct {
@@ -473,5 +477,358 @@ func TestParseCtlCursorArgs(t *testing.T) {
 	}
 	if _, err := parseCtlCursorArgs([]string{"agent-1", "tile-1", "bad", "0.5"}); err == nil {
 		t.Fatal("expected error for invalid x")
+	}
+	if _, err := parseCtlCursorArgs([]string{"bad/agent", "tile-1", "0.1", "0.2"}); err == nil {
+		t.Fatal("expected error for invalid agent_id")
+	}
+}
+
+func TestCtlInodeUnlinkProtection(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "sp-ino-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "shared.sock")
+
+	srv1, err := startCtlServer(sock, false, &fakeCtlTarget{})
+	if err != nil {
+		t.Fatalf("startCtlServer(1): %v", err)
+	}
+	// Second server replaces the socket file at the same path (new inode).
+	srv2, err := startCtlServer(sock, false, &fakeCtlTarget{})
+	if err != nil {
+		_ = srv1.Close()
+		t.Fatalf("startCtlServer(2): %v", err)
+	}
+	defer srv2.Close()
+
+	// Closing srv1 MUST NOT unlink srv2's socket.
+	if err := srv1.Close(); err != nil {
+		t.Fatalf("srv1.Close: %v", err)
+	}
+	if _, err := os.Stat(sock); err != nil {
+		t.Fatalf("expected socket to survive srv1.Close(), stat err=%v", err)
+	}
+	resp, err := ctlPing(sock, time.Second)
+	if err != nil || !resp.OK || resp.PID != os.Getpid() {
+		t.Fatalf("srv2 ping after srv1.Close() = (%+v, %v), want ok", resp, err)
+	}
+
+	// Closing srv2 (the actual inode owner) DOES remove the socket.
+	if err := srv2.Close(); err != nil {
+		t.Fatalf("srv2.Close: %v", err)
+	}
+	if _, err := os.Stat(sock); !os.IsNotExist(err) {
+		t.Fatalf("expected socket to be removed after srv2.Close(), stat err=%v", err)
+	}
+}
+
+func TestCtlPingRetryTimeoutAndLogging(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "sp-ping-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+
+	// 1. Ping succeeds and request logger records it.
+	sock := filepath.Join(sockDir, "ping.sock")
+	srv, err := startCtlServer(sock, false, &fakeCtlTarget{})
+	if err != nil {
+		t.Fatalf("startCtlServer: %v", err)
+	}
+	defer srv.Close()
+
+	var logMu sync.Mutex
+	var logs []string
+	srv.SetLogger(func(format string, args ...any) {
+		logMu.Lock()
+		logs = append(logs, fmt.Sprintf(format, args...))
+		logMu.Unlock()
+	})
+
+	resp, err := ctlPing(sock, time.Second)
+	if err != nil {
+		t.Fatalf("ctlPing: %v", err)
+	}
+	if !resp.OK || resp.PID != os.Getpid() {
+		t.Fatalf("unexpected ping response: %+v", resp)
+	}
+	logMu.Lock()
+	gotLogs := append([]string(nil), logs...)
+	logMu.Unlock()
+	if len(gotLogs) == 0 || !strings.Contains(gotLogs[0], "ping") {
+		t.Fatalf("expected request log containing ping, got %v", gotLogs)
+	}
+
+	// 2. Transient EOF retry succeeds on 3rd attempt.
+	flakySock := filepath.Join(sockDir, "flaky.sock")
+	ln, err := net.Listen("unix", flakySock)
+	if err != nil {
+		t.Fatalf("listen flaky: %v", err)
+	}
+	defer ln.Close()
+	var attempts atomic.Int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			n := attempts.Add(1)
+			if n < 3 {
+				_ = c.Close() // immediate EOF
+				continue
+			}
+			var req ctlRequest
+			_ = json.NewDecoder(c).Decode(&req)
+			_ = json.NewEncoder(c).Encode(ctlResponse{OK: true, PID: 4242})
+			_ = c.Close()
+		}
+	}()
+
+	resp, err = sendCtlRequestWithTimeout(flakySock, ctlRequest{Command: "ping"}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("retry on transient EOF failed: %v", err)
+	}
+	if !resp.OK || resp.PID != 4242 || attempts.Load() != 3 {
+		t.Fatalf("unexpected retry result: resp=%+v attempts=%d", resp, attempts.Load())
+	}
+
+	// 3. Timeout triggers promptly when server stalls.
+	slowSock := filepath.Join(sockDir, "slow.sock")
+	slowLn, err := net.Listen("unix", slowSock)
+	if err != nil {
+		t.Fatalf("listen slow: %v", err)
+	}
+	defer slowLn.Close()
+	go func() {
+		for {
+			c, err := slowLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				time.Sleep(2 * time.Second)
+			}(c)
+		}
+	}()
+
+	start := time.Now()
+	_, err = sendCtlRequestWithTimeout(slowSock, ctlRequest{Command: "ping"}, 120*time.Millisecond)
+	if err == nil {
+		t.Fatal("expected timeout error from slow server")
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+}
+
+func TestCtlNamedGallerySocketsAndAmbiguity(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "sp-named-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	t.Setenv("TMPDIR", sockDir)
+	t.Setenv("SWIFTPREVIEW_GALLERY", "")
+
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"alpha", filepath.Join(sockDir, "swiftpreview-gallery-alpha.sock")},
+		{"My App!", filepath.Join(sockDir, "swiftpreview-gallery-my-app.sock")},
+		{"latest", filepath.Join(sockDir, "swiftpreview-gallery-default.sock")},
+	}
+	for _, tc := range cases {
+		if got := gallerySocketForName(tc.name); got != tc.want {
+			t.Errorf("gallerySocketForName(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	gwA := newGalleryWindow(true, filepath.Join(t.TempDir(), "a.json"))
+	srvA, err := startCtlServer(gallerySocketForName("alpha"), false, gwA)
+	if err != nil {
+		t.Fatalf("start alpha: %v", err)
+	}
+	defer srvA.Close()
+
+	// Single live named gallery resolves unambiguously.
+	gotSock, err := gallerySocket()
+	if err != nil || gotSock != gallerySocketForName("alpha") {
+		t.Fatalf("single gallerySocket() = (%q, %v), want %q", gotSock, err, gallerySocketForName("alpha"))
+	}
+
+	// Start a second named gallery -> ambiguity error lists both and mentions SWIFTPREVIEW_GALLERY.
+	gwB := newGalleryWindow(true, filepath.Join(t.TempDir(), "b.json"))
+	srvB, err := startCtlServer(gallerySocketForName("beta"), false, gwB)
+	if err != nil {
+		t.Fatalf("start beta: %v", err)
+	}
+	defer srvB.Close()
+
+	live := listGallerySockets()
+	if len(live) != 2 || live[0].Name != "alpha" || live[1].Name != "beta" {
+		t.Fatalf("listGallerySockets() = %+v, want [alpha, beta]", live)
+	}
+
+	_, err = gallerySocket()
+	if err == nil {
+		t.Fatal("expected ambiguity error with 2 live galleries")
+	}
+	for _, want := range []string{"SWIFTPREVIEW_GALLERY", "alpha", "beta"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("ambiguity error %q missing %q", err.Error(), want)
+		}
+	}
+
+	// SWIFTPREVIEW_GALLERY accepts bare gallery name.
+	t.Setenv("SWIFTPREVIEW_GALLERY", "beta")
+	gotSock, err = gallerySocket()
+	if err != nil || gotSock != gallerySocketForName("beta") {
+		t.Fatalf("gallerySocket() with env=beta = (%q, %v), want %q", gotSock, err, gallerySocketForName("beta"))
+	}
+}
+
+func TestCtlTileUpsertActionBatchPrefixAndCursorClear(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "sp-ops-")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "ops.sock")
+
+	gw := newGalleryWindow(true, filepath.Join(t.TempDir(), "ann.json"))
+	srv, err := startCtlServer(sock, false, gw)
+	if err != nil {
+		t.Fatalf("startCtlServer: %v", err)
+	}
+	defer srv.Close()
+
+	// First upsert reports inserted.
+	resp, err := ctlTileUpsert(sock, GalleryTile{
+		TileID:    "app-card-1",
+		AgentID:   "agent-1",
+		Component: "Card One",
+		File:      "CardOne.swift",
+		RenderMS:  12,
+	})
+	if err != nil || !resp.OK || resp.TileID != "app-card-1" || resp.TileAction != "inserted" {
+		t.Fatalf("first upsert = (%+v, %v), want inserted", resp, err)
+	}
+
+	// Second upsert reports updated and marks tile changed.
+	resp, err = ctlTileUpsert(sock, GalleryTile{
+		TileID:    "app-card-1",
+		AgentID:   "agent-1",
+		Component: "Card One v2",
+		File:      "CardOne.swift",
+		RenderMS:  15,
+	})
+	if err != nil || !resp.OK || resp.TileID != "app-card-1" || resp.TileAction != "updated" {
+		t.Fatalf("second upsert = (%+v, %v), want updated", resp, err)
+	}
+	if !gw.isTileChanged("app-card-1") {
+		t.Fatal("expected updated tile to be marked changed")
+	}
+
+	// Batch upsert via JSONL parser.
+	jsonl := `{"tile_id":"app-card-2","agent_id":"agent-2","component":"Card Two","file":"CardTwo.swift","render_ms":10}
+{"tile_id":"other-1","agent_id":"agent-2","component":"Other","file":"Other.swift","render_ms":8}
+`
+	batch, err := parseTilesJSONL(strings.NewReader(jsonl))
+	if err != nil || len(batch) != 2 {
+		t.Fatalf("parseTilesJSONL = (%d, %v), want 2", len(batch), err)
+	}
+	resp, err = ctlTileUpsertBatch(sock, batch)
+	if err != nil || !resp.OK || resp.UpsertedCount != 2 {
+		t.Fatalf("ctlTileUpsertBatch = (%+v, %v), want upserted_count=2", resp, err)
+	}
+
+	// Status snapshot (off main thread) includes Files, Previews, and select by case-insensitive name.
+	resp, err = sendCtlRequest(sock, ctlRequest{Command: "select", Arg: "card two"})
+	if err != nil || !resp.OK || resp.SelectedName != "app-card-2" || resp.SelectedIndex != 1 {
+		t.Fatalf("select by name = (%+v, %v)", resp, err)
+	}
+	if len(resp.Files) != 3 || len(resp.Previews) != 3 {
+		t.Fatalf("expected 3 files and 3 previews in status, got files=%v previews=%v", resp.Files, resp.Previews)
+	}
+
+	// tile_remove_prefix removes app-card-* and leaves other-1.
+	resp, err = ctlTileRemovePrefix(sock, "app-card-")
+	if err != nil || !resp.OK || resp.RemovedCount != 2 || len(resp.Tiles) != 1 || resp.Tiles[0].TileID != "other-1" {
+		t.Fatalf("ctlTileRemovePrefix = (%+v, %v)", resp, err)
+	}
+
+	// cursor_clear single agent then all.
+	for _, aid := range []string{"agent-1", "agent-2"} {
+		if _, err := ctlCursorUpdate(sock, GhostCursor{AgentID: aid, TileID: "other-1", X: 0.5, Y: 0.5}); err != nil {
+			t.Fatalf("ctlCursorUpdate(%s): %v", aid, err)
+		}
+	}
+	resp, err = ctlCursorClear(sock, "agent-1")
+	if err != nil || !resp.OK || resp.RemovedCount != 1 || len(resp.Cursors) != 1 || resp.Cursors[0].AgentID != "agent-2" {
+		t.Fatalf("ctlCursorClear(agent-1) = (%+v, %v)", resp, err)
+	}
+	resp, err = ctlCursorClear(sock, "")
+	if err != nil || !resp.OK || resp.RemovedCount != 1 || len(resp.Cursors) != 0 {
+		t.Fatalf("ctlCursorClear('') = (%+v, %v)", resp, err)
+	}
+}
+
+func TestCtlStatusLiveWindowSnapshotAndFilters(t *testing.T) {
+	// liveWindow.ctlStatus() answers from a background goroutine without ui.Main.
+	lw := newLiveWindow([]string{"Weather.swift", "Charts.swift"}, "", true, true)
+	lw.statusMu.Lock()
+	lw.snapPreviews = []ctlPreviewInfo{
+		{Index: 0, Name: "Weather", Location: "Weather.swift:10"},
+		{Index: 1, Name: "Charts", Location: "Charts.swift:20"},
+	}
+	lw.snapSelected = 1
+	lw.statusMu.Unlock()
+
+	done := make(chan ctlResponse, 1)
+	go func() {
+		done <- lw.ctlStatus()
+	}()
+	st := <-done
+	if st.SelectedIndex != 1 || st.SelectedName != "Charts" || !st.DarkMode || len(st.Files) != 2 || len(st.Previews) != 2 {
+		t.Fatalf("unexpected liveWindow ctlStatus snapshot: %+v", st)
+	}
+
+	// filterGalleryTiles table-driven check (-q, -agent, -since).
+	t0 := time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
+	tiles := []GalleryTile{
+		{TileID: "t1", AgentID: "alpha", Component: "WeatherCard", UpdatedAt: t0},
+		{TileID: "t2", AgentID: "beta", Component: "ChartView", UpdatedAt: t0.Add(5 * time.Minute)},
+		{TileID: "t3", AgentID: "alpha", Component: "SettingsPane", UpdatedAt: t0.Add(10 * time.Minute)},
+	}
+	filterCases := []struct {
+		name   string
+		filter tileFilter
+		want   int
+	}{
+		{"all", tileFilter{}, 3},
+		{"by-agent", tileFilter{Agent: "ALPHA"}, 2},
+		{"by-query", tileFilter{Query: "chart"}, 1},
+		{"by-since", tileFilter{Since: t0.Add(4 * time.Minute)}, 2},
+		{"combined", tileFilter{Agent: "alpha", Since: t0.Add(5 * time.Minute), Query: "settings"}, 1},
+	}
+	for _, tc := range filterCases {
+		if got := len(filterGalleryTiles(tiles, tc.filter)); got != tc.want {
+			t.Errorf("filterGalleryTiles(%s) = %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	// ctlHelp returns non-empty per-command and overview usage mentioning SWIFTPREVIEW_GALLERY.
+	if h := ctlHelp(""); !strings.Contains(h, "SWIFTPREVIEW_GALLERY") || !strings.Contains(h, "ping") {
+		t.Fatalf("ctlHelp('') missing expected content: %s", h)
+	}
+	for _, cmd := range []string{"ping", "status", "tiles", "tile-remove", "cursor"} {
+		if h := ctlHelp(cmd); !strings.Contains(h, "Usage:") {
+			t.Errorf("ctlHelp(%q) missing Usage: %q", cmd, h)
+		}
 	}
 }

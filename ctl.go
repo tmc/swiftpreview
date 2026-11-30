@@ -3,12 +3,17 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,10 +21,18 @@ import (
 	"time"
 )
 
+const (
+	defaultCtlTimeout    = 30 * time.Second
+	defaultCtlDialTimout = 5 * time.Second
+	gallerySocketPrefix  = "swiftpreview-gallery-"
+)
+
 type ctlRequest struct {
 	Command    string           `json:"command"`
 	Arg        string           `json:"arg,omitempty"`
+	Prefix     string           `json:"prefix,omitempty"`
 	Tile       *GalleryTile     `json:"tile,omitempty"`
+	Tiles      []GalleryTile    `json:"tiles,omitempty"`
 	Annotation *HumanAnnotation `json:"annotation,omitempty"`
 	Cursor     *GhostCursor     `json:"cursor,omitempty"`
 }
@@ -38,7 +51,13 @@ type ctlResponse struct {
 	SelectedName  string            `json:"selected_name,omitempty"`
 	DarkMode      bool              `json:"dark_mode"`
 	PNGPath       string            `json:"png_path,omitempty"`
+	Files         []string          `json:"files,omitempty"`
 	Previews      []ctlPreviewInfo  `json:"previews,omitempty"`
+	TileID        string            `json:"tile_id,omitempty"`
+	TileAction    string            `json:"tile_action,omitempty"`
+	UpsertedCount int               `json:"upserted_count,omitempty"`
+	RemovedCount  int               `json:"removed_count,omitempty"`
+	RemovedIDs    []string          `json:"removed_ids,omitempty"`
 	Tiles         []GalleryTile     `json:"tiles,omitempty"`
 	Annotations   []HumanAnnotation `json:"annotations,omitempty"`
 	Cursors       []GhostCursor     `json:"cursors,omitempty"`
@@ -58,6 +77,11 @@ type ctlTileTarget interface {
 	ctlTiles() ctlResponse
 }
 
+type ctlBatchTileTarget interface {
+	ctlTileUpsertBatch(tiles []GalleryTile) (ctlResponse, error)
+	ctlTileRemovePrefix(prefix string) (ctlResponse, error)
+}
+
 type ctlAnnotationTarget interface {
 	ctlAnnotations() ctlResponse
 	ctlAnnotate(ann HumanAnnotation) (ctlResponse, error)
@@ -66,6 +90,7 @@ type ctlAnnotationTarget interface {
 
 type ctlCursorTarget interface {
 	ctlCursorUpdate(c GhostCursor) (ctlResponse, error)
+	ctlCursorClear(agentID string) (ctlResponse, error)
 	ctlCursors() ctlResponse
 }
 
@@ -81,13 +106,129 @@ func latestGallerySocketPath() string {
 	return filepath.Join(os.TempDir(), "swiftpreview-gallery-latest.sock")
 }
 
+// sanitizeGalleryName normalizes a gallery name into a safe filename token.
+func sanitizeGalleryName(name string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-'
+		if ok {
+			b.WriteRune(r)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	s := strings.Trim(b.String(), "-.")
+	if s == "" || s == "latest" {
+		return "default"
+	}
+	return s
+}
+
+// gallerySocketForName returns the Unix socket path for a named gallery.
+func gallerySocketForName(name string) string {
+	return filepath.Join(os.TempDir(), fmt.Sprintf("%s%s.sock", gallerySocketPrefix, sanitizeGalleryName(name)))
+}
+
+func resolveGalleryEnv(env string) string {
+	if strings.ContainsRune(env, filepath.Separator) || strings.HasSuffix(env, ".sock") {
+		return env
+	}
+	return gallerySocketForName(env)
+}
+
+// gallerySocketInfo describes a live gallery Unix socket discovered in os.TempDir().
+type gallerySocketInfo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+	PID  int    `json:"pid,omitempty"`
+}
+
+// listGallerySockets discovers live gallery sockets in os.TempDir() by probing
+// each candidate with a fast ping. Stale sockets that fail to respond are skipped.
+func listGallerySockets() []gallerySocketInfo {
+	seen := make(map[string]bool)
+	type candidate struct {
+		name string
+		path string
+	}
+	var cands []candidate
+
+	if matches, err := filepath.Glob(filepath.Join(os.TempDir(), gallerySocketPrefix+"*.sock")); err == nil {
+		for _, p := range matches {
+			base := filepath.Base(p)
+			if base == "swiftpreview-gallery-latest.sock" {
+				continue
+			}
+			resolved, err := filepath.EvalSymlinks(p)
+			if err != nil {
+				resolved = p
+			}
+			if seen[resolved] {
+				continue
+			}
+			seen[resolved] = true
+			name := strings.TrimSuffix(strings.TrimPrefix(base, gallerySocketPrefix), ".sock")
+			cands = append(cands, candidate{name: name, path: p})
+		}
+	}
+
+	// Include the target of latestGallerySocketPath() if it is not already covered.
+	latest := latestGallerySocketPath()
+	if target, err := os.Readlink(latest); err == nil && target != "" {
+		resolved, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			resolved = target
+		}
+		if !seen[resolved] {
+			seen[resolved] = true
+			cands = append(cands, candidate{name: "latest", path: target})
+		}
+	}
+
+	var live []gallerySocketInfo
+	for _, c := range cands {
+		resp, err := ctlPing(c.path, 200*time.Millisecond)
+		if err != nil || !resp.OK {
+			continue
+		}
+		live = append(live, gallerySocketInfo{
+			Name: c.name,
+			Path: c.path,
+			PID:  resp.PID,
+		})
+	}
+	sort.Slice(live, func(i, j int) bool {
+		if live[i].Name != live[j].Name {
+			return live[i].Name < live[j].Name
+		}
+		return live[i].Path < live[j].Path
+	})
+	return live
+}
+
 // gallerySocket resolves the socket of the running gallery for tile and
-// cursor commands, checking SWIFTPREVIEW_GALLERY and then the gallery
+// cursor commands, checking SWIFTPREVIEW_GALLERY, then live gallery sockets
+// (returning an actionable error if several are running), and then the gallery
 // symlink. Unlike defaultGallerySocket it never falls back to a preview
 // window's socket, which cannot serve tiles.
 func gallerySocket() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); env != "" {
-		return env, nil
+		return resolveGalleryEnv(env), nil
+	}
+	live := listGallerySockets()
+	if len(live) > 1 {
+		var b strings.Builder
+		b.WriteString("ctl: multiple swiftpreview galleries are running; set SWIFTPREVIEW_GALLERY or pass -socket:\n")
+		for _, g := range live {
+			fmt.Fprintf(&b, "  - %s (pid %d): %s\n", g.Name, g.PID, g.Path)
+		}
+		return "", errors.New(strings.TrimRight(b.String(), "\n"))
+	}
+	if len(live) == 1 {
+		return live[0].Path, nil
 	}
 	p := latestGallerySocketPath()
 	if _, err := os.Stat(p); err != nil {
@@ -101,7 +242,7 @@ func gallerySocket() (string, error) {
 // and finally falling back to the latest generic ctl socket.
 func defaultGallerySocket() string {
 	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_GALLERY")); env != "" {
-		return env
+		return resolveGalleryEnv(env)
 	}
 	gallerySock := latestGallerySocketPath()
 	if _, err := os.Stat(gallerySock); err == nil {
@@ -130,15 +271,64 @@ func removeSocketSymlink(linkPath, socketPath string) {
 	}
 }
 
+func ctlLogEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("SWIFTPREVIEW_CTL_LOG")))
+	return v != "" && v != "0" && v != "false" && v != "no"
+}
+
+func socketStat(path string) (dev, ino uint64, ok bool) {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || st == nil {
+		return 0, 0, false
+	}
+	return uint64(st.Dev), st.Ino, true
+}
+
+// removeOwnedSocket unlinks path only if its (dev, ino) still matches the
+// socket created by this process, preventing a race where a restarted server's
+// socket at the same path gets deleted by an exiting predecessor.
+func removeOwnedSocket(path string, dev, ino uint64) bool {
+	curDev, curIno, ok := socketStat(path)
+	if !ok || curDev != dev || curIno != ino {
+		return false
+	}
+	return os.Remove(path) == nil
+}
+
 type ctlServer struct {
 	socketPath        string
 	latestPath        string
 	latestGalleryPath string
 	updateLatest      bool
+	sockDev           uint64
+	sockIno           uint64
+	hasStat           bool
 	ln                net.Listener
 	target            ctlTarget
+	logMu             sync.RWMutex
+	logf              func(format string, args ...any)
 	closeOnce         sync.Once
 	wg                sync.WaitGroup
+}
+
+// SetLogger installs an optional request logger on the ctl server.
+func (s *ctlServer) SetLogger(fn func(format string, args ...any)) {
+	s.logMu.Lock()
+	s.logf = fn
+	s.logMu.Unlock()
+}
+
+func (s *ctlServer) logRequest(format string, args ...any) {
+	s.logMu.RLock()
+	fn := s.logf
+	s.logMu.RUnlock()
+	if fn != nil {
+		fn(format, args...)
+	}
 }
 
 // sweepStaleCtlSockets removes swiftpreview-ctl-<pid>.sock files in os.TempDir()
@@ -178,18 +368,30 @@ func startCtlServer(socketPath string, updateLatest bool, target ctlTarget) (*ct
 	if err != nil {
 		return nil, fmt.Errorf("ctl: listen %s: %w", socketPath, err)
 	}
+	// Disable net.UnixListener's unconditional unlink-on-close so Close()
+	// can verify inode ownership before removing socketPath.
+	if uln, ok := ln.(*net.UnixListener); ok {
+		uln.SetUnlinkOnClose(false)
+	}
 	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = ln.Close()
 		_ = os.Remove(socketPath)
 		return nil, fmt.Errorf("ctl: chmod %s: %w", socketPath, err)
 	}
 
+	dev, ino, hasStat := socketStat(socketPath)
 	s := &ctlServer{
 		socketPath:   socketPath,
 		latestPath:   latestCtlSocketPath(),
 		updateLatest: updateLatest,
+		sockDev:      dev,
+		sockIno:      ino,
+		hasStat:      hasStat,
 		ln:           ln,
 		target:       target,
+	}
+	if ctlLogEnabled() {
+		s.logf = log.Printf
 	}
 	if _, isGallery := target.(ctlTileTarget); isGallery {
 		s.latestGalleryPath = latestGallerySocketPath()
@@ -227,9 +429,11 @@ func (s *ctlServer) serve() {
 }
 
 func (s *ctlServer) handleConn(c net.Conn) {
-	_ = c.SetDeadline(time.Now().Add(30 * time.Second))
+	start := time.Now()
+	_ = c.SetDeadline(start.Add(defaultCtlTimeout))
 	var req ctlRequest
 	if err := json.NewDecoder(c).Decode(&req); err != nil {
+		s.logRequest("ctl: decode error (%s): %v", time.Since(start).Round(time.Microsecond), err)
 		_ = json.NewEncoder(c).Encode(ctlResponse{
 			OK:    false,
 			Error: fmt.Sprintf("invalid request: %v", err),
@@ -238,12 +442,19 @@ func (s *ctlServer) handleConn(c net.Conn) {
 	}
 
 	resp := s.dispatch(req)
+	if resp.OK {
+		s.logRequest("ctl: %s ok (%s)", req.Command, time.Since(start).Round(time.Microsecond))
+	} else {
+		s.logRequest("ctl: %s err=%q (%s)", req.Command, resp.Error, time.Since(start).Round(time.Microsecond))
+	}
 	_ = json.NewEncoder(c).Encode(resp)
 }
 
 func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 	cmd := strings.ToLower(strings.TrimSpace(req.Command))
 	switch cmd {
+	case "ping":
+		return ctlResponse{OK: true, PID: os.Getpid()}
 	case "status":
 		resp := s.target.ctlStatus()
 		resp.OK = true
@@ -297,6 +508,36 @@ func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 		}
 		resp.OK = true
 		return resp
+	case "tile_upsert_batch":
+		tt, ok := s.target.(ctlTileTarget)
+		if !ok {
+			return ctlResponse{OK: false, Error: "tile_upsert_batch not supported by this window"}
+		}
+		tiles := req.Tiles
+		if len(tiles) == 0 && strings.TrimSpace(req.Arg) != "" {
+			parsed, err := parseTilesJSONL(strings.NewReader(req.Arg))
+			if err != nil {
+				return ctlResponse{OK: false, Error: fmt.Sprintf("invalid batch tile JSON: %v", err)}
+			}
+			tiles = parsed
+		}
+		if len(tiles) == 0 {
+			return ctlResponse{OK: false, Error: "tile_upsert_batch requires at least one tile"}
+		}
+		if bt, ok := s.target.(ctlBatchTileTarget); ok {
+			resp, err := bt.ctlTileUpsertBatch(tiles)
+			if err != nil {
+				return ctlResponse{OK: false, Error: err.Error()}
+			}
+			resp.OK = true
+			return resp
+		}
+		for _, tile := range tiles {
+			if _, err := tt.ctlTileUpsert(tile); err != nil {
+				return ctlResponse{OK: false, Error: err.Error()}
+			}
+		}
+		return ctlResponse{OK: true, PID: os.Getpid(), UpsertedCount: len(tiles)}
 	case "tile_remove":
 		tt, ok := s.target.(ctlTileTarget)
 		if !ok {
@@ -310,6 +551,24 @@ func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 			return ctlResponse{OK: false, Error: "tile_remove requires a tile_id"}
 		}
 		resp, err := tt.ctlTileRemove(tileID)
+		if err != nil {
+			return ctlResponse{OK: false, Error: err.Error()}
+		}
+		resp.OK = true
+		return resp
+	case "tile_remove_prefix":
+		bt, ok := s.target.(ctlBatchTileTarget)
+		if !ok {
+			return ctlResponse{OK: false, Error: "tile_remove_prefix not supported by this window"}
+		}
+		prefix := strings.TrimSpace(req.Prefix)
+		if prefix == "" {
+			prefix = strings.TrimSpace(req.Arg)
+		}
+		if prefix == "" {
+			return ctlResponse{OK: false, Error: "tile_remove_prefix requires a prefix"}
+		}
+		resp, err := bt.ctlTileRemovePrefix(prefix)
 		if err != nil {
 			return ctlResponse{OK: false, Error: err.Error()}
 		}
@@ -388,6 +647,17 @@ func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 		}
 		resp.OK = true
 		return resp
+	case "cursor_clear":
+		ct, ok := s.target.(ctlCursorTarget)
+		if !ok {
+			return ctlResponse{OK: false, Error: "cursor_clear not supported by this window"}
+		}
+		resp, err := ct.ctlCursorClear(strings.TrimSpace(req.Arg))
+		if err != nil {
+			return ctlResponse{OK: false, Error: err.Error()}
+		}
+		resp.OK = true
+		return resp
 	case "cursors":
 		ct, ok := s.target.(ctlCursorTarget)
 		if !ok {
@@ -399,7 +669,7 @@ func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
 	default:
 		return ctlResponse{
 			OK:    false,
-			Error: fmt.Sprintf("unknown ctl command %q (valid: select, scheme, reload, screenshot, status, tile_upsert, tile_remove, tiles, annotations, annotate, clear_annotations, cursor_update, cursors)", req.Command),
+			Error: fmt.Sprintf("unknown ctl command %q (valid: ping, select, scheme, reload, screenshot, status, tile_upsert, tile_upsert_batch, tile_remove, tile_remove_prefix, tiles, annotations, annotate, clear_annotations, cursor_update, cursor_clear, cursors)", req.Command),
 		}
 	}
 }
@@ -409,7 +679,9 @@ func (s *ctlServer) Close() error {
 	s.closeOnce.Do(func() {
 		retErr = s.ln.Close()
 		s.wg.Wait()
-		_ = os.Remove(s.socketPath)
+		if s.hasStat {
+			removeOwnedSocket(s.socketPath, s.sockDev, s.sockIno)
+		}
 		if s.updateLatest {
 			removeSocketSymlink(s.latestPath, s.socketPath)
 			removeSocketSymlink(s.latestGalleryPath, s.socketPath)
@@ -418,26 +690,117 @@ func (s *ctlServer) Close() error {
 	return retErr
 }
 
+func isTransientCtlErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
 func sendCtlRequest(socketPath string, req ctlRequest) (ctlResponse, error) {
+	return sendCtlRequestWithTimeout(socketPath, req, defaultCtlTimeout)
+}
+
+// sendCtlRequestWithTimeout sends a single ctl request over a Unix socket with
+// an overall timeout and exponential-backoff retries on transient dial/EOF errors.
+func sendCtlRequestWithTimeout(socketPath string, req ctlRequest, timeout time.Duration) (ctlResponse, error) {
 	if socketPath == "" {
 		socketPath = latestCtlSocketPath()
 	}
-	conn, err := net.DialTimeout("unix", socketPath, 5*time.Second)
-	if err != nil {
-		return ctlResponse{}, fmt.Errorf("ctl: connect %s: %w", socketPath, err)
+	if timeout <= 0 {
+		timeout = defaultCtlTimeout
 	}
-	defer conn.Close()
+	deadline := time.Now().Add(timeout)
 
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		return ctlResponse{}, fmt.Errorf("ctl: send request: %w", err)
-	}
+	const maxAttempts = 4
+	backoff := 25 * time.Millisecond
+	var lastErr error
 
-	var resp ctlResponse
-	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		return ctlResponse{}, fmt.Errorf("ctl: read response: %w", err)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			if lastErr != nil {
+				return ctlResponse{}, lastErr
+			}
+			return ctlResponse{}, fmt.Errorf("ctl: timeout connecting to %s", socketPath)
+		}
+
+		dialTimeout := defaultCtlDialTimout
+		if rem < dialTimeout {
+			dialTimeout = rem
+		}
+		conn, err := net.DialTimeout("unix", socketPath, dialTimeout)
+		if err != nil {
+			lastErr = fmt.Errorf("ctl: connect %s: %w", socketPath, err)
+			if !isTransientCtlErr(err) || attempt == maxAttempts-1 {
+				return ctlResponse{}, lastErr
+			}
+			sleep := backoff
+			if r := time.Until(deadline); r <= 0 {
+				return ctlResponse{}, lastErr
+			} else if sleep > r {
+				sleep = r
+			}
+			time.Sleep(sleep)
+			backoff *= 2
+			continue
+		}
+
+		_ = conn.SetDeadline(deadline)
+		if err := json.NewEncoder(conn).Encode(req); err != nil {
+			_ = conn.Close()
+			lastErr = fmt.Errorf("ctl: send request: %w", err)
+			if !isTransientCtlErr(err) || attempt == maxAttempts-1 {
+				return ctlResponse{}, lastErr
+			}
+			sleep := backoff
+			if r := time.Until(deadline); r <= 0 {
+				return ctlResponse{}, lastErr
+			} else if sleep > r {
+				sleep = r
+			}
+			time.Sleep(sleep)
+			backoff *= 2
+			continue
+		}
+
+		var resp ctlResponse
+		err = json.NewDecoder(conn).Decode(&resp)
+		_ = conn.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("ctl: read response: %w", err)
+			if !isTransientCtlErr(err) || attempt == maxAttempts-1 {
+				return ctlResponse{}, lastErr
+			}
+			sleep := backoff
+			if r := time.Until(deadline); r <= 0 {
+				return ctlResponse{}, lastErr
+			} else if sleep > r {
+				sleep = r
+			}
+			time.Sleep(sleep)
+			backoff *= 2
+			continue
+		}
+		return resp, nil
 	}
-	return resp, nil
+	return ctlResponse{}, lastErr
+}
+
+func ctlPing(socketPath string, timeout time.Duration) (ctlResponse, error) {
+	if socketPath == "" {
+		socketPath = latestCtlSocketPath()
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	return sendCtlRequestWithTimeout(socketPath, ctlRequest{Command: "ping"}, timeout)
 }
 
 func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
@@ -453,6 +816,59 @@ func ctlTileUpsert(socketPath string, tile GalleryTile) (ctlResponse, error) {
 	})
 }
 
+func ctlTileUpsertBatch(socketPath string, tiles []GalleryTile) (ctlResponse, error) {
+	if socketPath == "" {
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
+	}
+	return sendCtlRequest(socketPath, ctlRequest{
+		Command: "tile_upsert_batch",
+		Tiles:   tiles,
+	})
+}
+
+// parseTilesJSONL parses newline-delimited GalleryTile JSON objects or a JSON
+// array of GalleryTile objects from r.
+func parseTilesJSONL(r io.Reader) ([]GalleryTile, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return nil, fmt.Errorf("read tiles: %w", err)
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '[' {
+		var tiles []GalleryTile
+		if err := json.Unmarshal(trimmed, &tiles); err != nil {
+			return nil, fmt.Errorf("decode tile array: %w", err)
+		}
+		return tiles, nil
+	}
+	var tiles []GalleryTile
+	sc := bufio.NewScanner(bytes.NewReader(trimmed))
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	lineNo := 0
+	for sc.Scan() {
+		lineNo++
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var t GalleryTile
+		if err := json.Unmarshal([]byte(line), &t); err != nil {
+			return nil, fmt.Errorf("decode tile line %d: %w", lineNo, err)
+		}
+		tiles = append(tiles, t)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan tiles: %w", err)
+	}
+	return tiles, nil
+}
+
 func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
 	if socketPath == "" {
 		var err error
@@ -463,6 +879,19 @@ func ctlTileRemove(socketPath, tileID string) (ctlResponse, error) {
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "tile_remove",
 		Arg:     tileID,
+	})
+}
+
+func ctlTileRemovePrefix(socketPath, prefix string) (ctlResponse, error) {
+	if socketPath == "" {
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
+	}
+	return sendCtlRequest(socketPath, ctlRequest{
+		Command: "tile_remove_prefix",
+		Prefix:  prefix,
 	})
 }
 
@@ -519,6 +948,19 @@ func ctlCursorUpdate(socketPath string, c GhostCursor) (ctlResponse, error) {
 	})
 }
 
+func ctlCursorClear(socketPath, agentID string) (ctlResponse, error) {
+	if socketPath == "" {
+		var err error
+		if socketPath, err = gallerySocket(); err != nil {
+			return ctlResponse{}, err
+		}
+	}
+	return sendCtlRequest(socketPath, ctlRequest{
+		Command: "cursor_clear",
+		Arg:     agentID,
+	})
+}
+
 func ctlCursors(socketPath string) (ctlResponse, error) {
 	if socketPath == "" {
 		var err error
@@ -529,6 +971,109 @@ func ctlCursors(socketPath string) (ctlResponse, error) {
 	return sendCtlRequest(socketPath, ctlRequest{
 		Command: "cursors",
 	})
+}
+
+// tileFilter filters gallery tiles by search query, agent ID, and update time.
+type tileFilter struct {
+	Query string
+	Agent string
+	Since time.Time
+}
+
+// filterGalleryTiles returns tiles matching all non-zero criteria in f.
+func filterGalleryTiles(tiles []GalleryTile, f tileFilter) []GalleryTile {
+	q := strings.ToLower(strings.TrimSpace(f.Query))
+	agent := strings.TrimSpace(f.Agent)
+	if q == "" && agent == "" && f.Since.IsZero() {
+		out := make([]GalleryTile, len(tiles))
+		copy(out, tiles)
+		return out
+	}
+	out := make([]GalleryTile, 0, len(tiles))
+	for _, t := range tiles {
+		if agent != "" && !strings.EqualFold(strings.TrimSpace(t.AgentID), agent) {
+			continue
+		}
+		if !f.Since.IsZero() && t.UpdatedAt.Before(f.Since) {
+			continue
+		}
+		if q != "" {
+			hay := strings.ToLower(strings.Join([]string{
+				t.TileID,
+				t.AgentID,
+				t.Component,
+				t.PreviewName,
+				t.File,
+				t.ErrorSummary,
+			}, "\x00"))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// ctlHelp returns usage text for `swiftpreview ctl` or a specific subcommand.
+func ctlHelp(cmd string) string {
+	switch strings.ToLower(strings.TrimSpace(cmd)) {
+	case "ping":
+		return "Usage: swiftpreview ctl [-socket path] [-timeout dur] ping\nCheck whether the target swiftpreview window or gallery is responsive without touching UI state."
+	case "status":
+		return "Usage: swiftpreview ctl [-socket path] status\nReturn JSON status (pid, selected_index, selected_name, dark_mode, files, previews, tiles)."
+	case "select":
+		return "Usage: swiftpreview ctl [-socket path] select <index|name|tile_id|all>\nSelect a preview or gallery tile by 0-based index or case-insensitive name."
+	case "scheme":
+		return "Usage: swiftpreview ctl [-socket path] scheme <dark|light>\nSwitch the running window's color scheme."
+	case "reload":
+		return "Usage: swiftpreview ctl [-socket path] reload\nTrigger an immediate recompile/refresh in the running window."
+	case "screenshot":
+		return "Usage: swiftpreview ctl [-socket path] screenshot <out.png>\nCapture a PNG screenshot of the running window."
+	case "tiles":
+		return "Usage: swiftpreview ctl [-socket path] tiles [-q query] [-agent id] [-since dur]\nList tiles in the running gallery, optionally filtered by query, agent, or age."
+	case "tile-upsert", "tile_upsert":
+		return "Usage: swiftpreview ctl [-socket path] tile-upsert '<json>'\nInsert or update a gallery tile. Response includes tile_id and tile_action (inserted or updated)."
+	case "tile-upsert-batch", "tile_upsert_batch":
+		return "Usage: swiftpreview ctl [-socket path] tile-upsert-batch < tiles.jsonl\nInsert or update multiple gallery tiles from JSONL or a JSON array."
+	case "tile-remove", "tile_remove":
+		return "Usage: swiftpreview ctl [-socket path] tile-remove [-prefix p] <tile_id>\nRemove one tile by ID or all tiles matching -prefix."
+	case "cursor", "cursor_update":
+		return "Usage: swiftpreview ctl [-socket path] cursor [-clear [agent_id]] | <agent_id> <tile_id> <x> <y> [action] [label]\nUpdate a multiplayer ghost cursor or clear active cursors."
+	case "cursors":
+		return "Usage: swiftpreview ctl [-socket path] cursors\nList non-expired ghost cursors in the running gallery."
+	case "annotations":
+		return "Usage: swiftpreview ctl [-socket path] annotations\nList human annotations recorded on the running window or gallery."
+	case "annotate":
+		return "Usage: swiftpreview ctl [-socket path] annotate '<json|note>'\nAdd an annotation to the running window or gallery."
+	case "clear-annotations", "clear_annotations":
+		return "Usage: swiftpreview ctl [-socket path] clear-annotations\nClear all recorded annotations."
+	default:
+		return strings.Join([]string{
+			"Usage: swiftpreview ctl [-socket path] [-timeout dur] <command> [args]",
+			"",
+			"Commands:",
+			"  ping               Fast liveness check (returns pid)",
+			"  status             Window/gallery status snapshot (files, previews, selection)",
+			"  select             Select preview or tile by index or name",
+			"  scheme             Switch dark or light appearance",
+			"  reload             Trigger recompile/refresh",
+			"  screenshot         Save window screenshot PNG",
+			"  tiles              List gallery tiles (supports -q, -agent, -since)",
+			"  tile-upsert        Insert or update a gallery tile from JSON",
+			"  tile-upsert-batch  Batch upsert gallery tiles from JSONL",
+			"  tile-remove        Remove a tile by ID or -prefix",
+			"  cursor             Update a ghost cursor (or -clear [agent_id])",
+			"  cursors            List active ghost cursors",
+			"  annotations        List human annotations",
+			"  annotate           Add a human annotation",
+			"  clear-annotations  Clear all human annotations",
+			"",
+			"Environment:",
+			"  SWIFTPREVIEW_GALLERY  Target gallery name or Unix socket path",
+			"  SWIFTPREVIEW_CTL_LOG  Set to 1 on server to log ctl requests",
+		}, "\n")
+	}
 }
 
 // parseCtlCursorArgs parses positional arguments for `swiftpreview ctl cursor`:
@@ -559,6 +1104,9 @@ func parseCtlCursorArgs(args []string) (GhostCursor, error) {
 	}
 	if c.AgentID == "" {
 		return GhostCursor{}, fmt.Errorf("ctl cursor: agent_id is required")
+	}
+	if err := validateAgentID(c.AgentID); err != nil {
+		return GhostCursor{}, fmt.Errorf("ctl cursor: %w", err)
 	}
 	return c, nil
 }
