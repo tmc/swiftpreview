@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"image/png"
 	"os"
+
+	"github.com/tmc/swiftpreview/internal/visualoracle"
 )
 
 // VisualLintReport summarizes lightweight visual-lint checks run on a rendered PNG.
@@ -13,11 +15,36 @@ type VisualLintReport struct {
 	Blank                   bool     `json:"blank"`
 	PlaceholderYellowPixels int      `json:"placeholder_yellow_pixels"`
 	ColoredPixels           int      `json:"colored_pixels"`
+	LargeBlackRegion        bool     `json:"large_black_region,omitempty"`
+	Overflow                bool     `json:"overflow,omitempty"`
 	Warnings                []string `json:"warnings,omitempty"`
 }
 
+// CheckOverflow reports whether a view's intrinsic fitting size exceeds the
+// rendered frame size by more than 1pt along either axis.
+func CheckOverflow(renderW, renderH, fittingW, fittingH float64) (string, bool) {
+	iss, ok := visualoracle.CheckOverflow(renderW, renderH, fittingW, fittingH)
+	if !ok {
+		return "", false
+	}
+	return iss.Message, true
+}
+
+// RecordOverflow checks whether fittingW x fittingH exceeds renderW x renderH
+// by more than 1pt and, when it does, marks Overflow and appends a warning.
+func (r *VisualLintReport) RecordOverflow(renderW, renderH, fittingW, fittingH float64) bool {
+	msg, ok := CheckOverflow(renderW, renderH, fittingW, fittingH)
+	if !ok {
+		return false
+	}
+	r.Overflow = true
+	r.Warnings = append(r.Warnings, msg)
+	return true
+}
+
 // LintPNG decodes the PNG at path and checks for AppKit/ImageRenderer
-// placeholder-yellow pixels and blank or near-empty frames.
+// placeholder-yellow pixels, blank or near-empty frames, and large uniform
+// pure-black region artifacts.
 func LintPNG(path string) (VisualLintReport, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -67,6 +94,10 @@ func LintPNG(path string) (VisualLintReport, error) {
 			"frame appears blank or near-empty (%d non-background pixels)",
 			report.ColoredPixels,
 		))
+	}
+	if iss, ok := visualoracle.DetectLargeBlackRegion(img); ok {
+		report.LargeBlackRegion = true
+		report.Warnings = append(report.Warnings, iss.Message)
 	}
 
 	return report, nil

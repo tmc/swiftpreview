@@ -21,10 +21,12 @@ type AssertionResult struct {
 //   - "not_blank"
 //   - "has_marks"
 //   - "no_placeholders"
+//   - "no_black_bars"
 //   - "no_overlaps"
 //   - "no_clipping"
 //   - "changed_from_prev"
 //   - "colored_pixels >= <N>" (and >, <=, <)
+//   - "content_coverage >= <N>" (and >, <=, <)
 //   - "contrast >= <N>" (and >, <=, <)
 //   - "text '<substr>' visible"
 //   - "role '<role>' exists"
@@ -78,6 +80,18 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 			Reason:     fmt.Sprintf("detected %d placeholder-yellow pixels", audit.PlaceholderYellowPixels),
 		}
 
+	case "no_black_bars":
+		if iss := findIssue(audit.Issues, "large_black_region"); iss != nil {
+			r := iss.Rect
+			return AssertionResult{
+				Expression: expr,
+				Passed:     false,
+				Reason:     iss.Message,
+				FailRect:   rectPtrIfNonZero(r),
+			}
+		}
+		return AssertionResult{Expression: expr, Passed: true}
+
 	case "no_overlaps":
 		if iss := findIssue(audit.Issues, "sibling_overlap"); iss != nil {
 			r := iss.Rect
@@ -98,6 +112,13 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 				Passed:     false,
 				Reason:     iss.Message,
 				FailRect:   rectPtrIfNonZero(r),
+			}
+		}
+		if iss := findIssue(audit.Issues, "intrinsic_overflow"); iss != nil {
+			return AssertionResult{
+				Expression: expr,
+				Passed:     false,
+				Reason:     iss.Message,
 			}
 		}
 		return AssertionResult{Expression: expr, Passed: true}

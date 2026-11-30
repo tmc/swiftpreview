@@ -139,6 +139,10 @@ func Audit(img image.Image, pngBytes []byte, nodes []Node, scale float64, level 
 			Message:  msg,
 		})
 	}
+	if iss, ok := DetectLargeBlackRegion(img); ok {
+		report.Warnings = append(report.Warnings, iss.Message)
+		report.Issues = append(report.Issues, iss)
+	}
 
 	lvl := strings.ToLower(strings.TrimSpace(level))
 	if lvl == "hig" || lvl == "full" {
@@ -149,6 +153,186 @@ func Audit(img image.Image, pngBytes []byte, nodes []Node, scale float64, level 
 	}
 
 	return report
+}
+
+// CheckOverflow reports an "intrinsic_overflow" warning issue when the view's
+// intrinsic fitting size exceeds the rendered frame by more than 1pt along
+// either axis.
+func CheckOverflow(renderW, renderH, fittingW, fittingH float64) (AuditIssue, bool) {
+	if renderW <= 0 || renderH <= 0 || fittingW <= 0 || fittingH <= 0 {
+		return AuditIssue{}, false
+	}
+	if fittingW > renderW+1 || fittingH > renderH+1 {
+		msg := fmt.Sprintf("intrinsic size %.0fx%.0fpt exceeds rendered frame %.0fx%.0fpt (possible overflow/clipping)",
+			fittingW, fittingH, renderW, renderH)
+		return AuditIssue{
+			Code:     "intrinsic_overflow",
+			Severity: "warning",
+			Message:  msg,
+		}, true
+	}
+	return AuditIssue{}, false
+}
+
+// RecordOverflow checks whether fittingW x fittingH exceeds renderW x renderH
+// by more than 1pt and, when it does, appends the issue and warning to r.
+func (r *AuditReport) RecordOverflow(renderW, renderH, fittingW, fittingH float64) bool {
+	iss, ok := CheckOverflow(renderW, renderH, fittingW, fittingH)
+	if !ok {
+		return false
+	}
+	r.Issues = append(r.Issues, iss)
+	r.Warnings = append(r.Warnings, iss.Message)
+	return true
+}
+
+// DetectLargeBlackRegion checks img for large pure-black (R<=4, G<=4, B<=4,
+// A>=250) bar or region artifacts such as macOS selected List row black bars
+// or segmented Picker black rows. It flags either:
+//   - a contiguous horizontal pure-black band >= 40% of image width and >= 18px
+//     tall on a non-pure-black background (including dark gray #1E1E1E), or
+//   - pure-black pixels exceeding 25% of a non-dark frame.
+func DetectLargeBlackRegion(img image.Image) (AuditIssue, bool) {
+	if img == nil || img.Bounds().Empty() {
+		return AuditIssue{}, false
+	}
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	totalPixels := w * h
+	if totalPixels == 0 {
+		return AuditIssue{}, false
+	}
+
+	bgR, bgG, bgB, bgA := pixelAtUnpremul(img, b.Min.X, b.Min.Y)
+	if isPureBlack(bgR, bgG, bgB, bgA) {
+		return AuditIssue{}, false
+	}
+	bgIsDark := int(bgR)+int(bgG)+int(bgB) <= 180
+
+	minBandW := int(math.Ceil(float64(w) * 0.40))
+	if minBandW < 1 {
+		minBandW = 1
+	}
+	const minBandH = 18
+
+	var (
+		pureBlackPixels int
+		pbMinX, pbMinY  = w, h
+		pbMaxX, pbMaxY  = -1, -1
+
+		activeStartY, activeX0, activeX1, activeH int
+		bestX0, bestY0, bestW, bestH              int
+	)
+
+	flushBand := func() {
+		if activeH >= minBandH {
+			bw := activeX1 - activeX0
+			if bw*activeH > bestW*bestH {
+				bestX0, bestY0, bestW, bestH = activeX0, activeStartY, bw, activeH
+			}
+		}
+		activeH = 0
+	}
+
+	for y := 0; y < h; y++ {
+		var (
+			curStart, curLen   int
+			bestStart, bestLen int
+		)
+		for x := 0; x < w; x++ {
+			r, g, bl, a := pixelAtUnpremul(img, b.Min.X+x, b.Min.Y+y)
+			if isPureBlack(r, g, bl, a) {
+				pureBlackPixels++
+				if x < pbMinX {
+					pbMinX = x
+				}
+				if y < pbMinY {
+					pbMinY = y
+				}
+				if x > pbMaxX {
+					pbMaxX = x
+				}
+				if y > pbMaxY {
+					pbMaxY = y
+				}
+				if curLen == 0 {
+					curStart = x
+				}
+				curLen++
+				if curLen > bestLen {
+					bestStart, bestLen = curStart, curLen
+				}
+			} else {
+				curLen = 0
+			}
+		}
+
+		if bestLen >= minBandW {
+			runX0, runX1 := bestStart, bestStart+bestLen
+			if activeH > 0 {
+				ix0 := maxInt(activeX0, runX0)
+				ix1 := minInt(activeX1, runX1)
+				if ix1-ix0 >= minBandW {
+					activeX0, activeX1 = ix0, ix1
+					activeH++
+				} else {
+					flushBand()
+					activeStartY, activeX0, activeX1, activeH = y, runX0, runX1, 1
+				}
+			} else {
+				activeStartY, activeX0, activeX1, activeH = y, runX0, runX1, 1
+			}
+		} else if activeH > 0 {
+			flushBand()
+		}
+	}
+	if activeH > 0 {
+		flushBand()
+	}
+
+	if bestH >= minBandH {
+		rect := [4]int{bestX0, bestY0, bestW, bestH}
+		msg := fmt.Sprintf("detected large pure-black region (%dx%dpx at %d,%d; possible selection bar or rendering artifact)",
+			bestW, bestH, bestX0, bestY0)
+		return AuditIssue{
+			Code:     "large_black_region",
+			Severity: "warning",
+			Message:  msg,
+			Rect:     rect,
+		}, true
+	}
+
+	if !bgIsDark && float64(pureBlackPixels)/float64(totalPixels) > 0.25 {
+		rect := [4]int{pbMinX, pbMinY, pbMaxX - pbMinX + 1, pbMaxY - pbMinY + 1}
+		pct := float64(pureBlackPixels) / float64(totalPixels) * 100.0
+		msg := fmt.Sprintf("detected large pure-black area (%.1f%% of non-dark frame; possible rendering artifact)", pct)
+		return AuditIssue{
+			Code:     "large_black_region",
+			Severity: "warning",
+			Message:  msg,
+			Rect:     rect,
+		}, true
+	}
+
+	return AuditIssue{}, false
+}
+
+func isPureBlack(r, g, b, a uint8) bool {
+	return r <= 4 && g <= 4 && b <= 4 && a >= 250
+}
+
+func pixelAtUnpremul(img image.Image, x, y int) (uint8, uint8, uint8, uint8) {
+	switch m := img.(type) {
+	case *image.NRGBA:
+		off := m.PixOffset(x, y)
+		return m.Pix[off], m.Pix[off+1], m.Pix[off+2], m.Pix[off+3]
+	case *image.RGBA:
+		off := m.PixOffset(x, y)
+		return unpremul(m.Pix[off], m.Pix[off+1], m.Pix[off+2], m.Pix[off+3])
+	default:
+		r16, g16, b16, a16 := img.At(x, y).RGBA()
+		return unpremul16(r16, g16, b16, a16)
+	}
 }
 
 // scanPixelsFast performs a direct Pix-slice scan on *image.NRGBA and *image.RGBA

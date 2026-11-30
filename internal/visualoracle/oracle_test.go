@@ -274,6 +274,106 @@ func TestEvaluateAssertions(t *testing.T) {
 	}
 }
 
+func TestCheckOverflowAndAssertion(t *testing.T) {
+	tests := []struct {
+		name                         string
+		renderW, renderH, fitW, fitH float64
+		wantIssue                    bool
+	}{
+		{"fits_exactly", 400, 300, 400, 300, false},
+		{"within_tolerance", 400, 300, 401, 300.5, false},
+		{"exceeds_width", 400, 300, 450, 280, true},
+		{"exceeds_height", 400, 300, 380, 350, true},
+		{"non_positive_ignored", 400, 300, 0, 350, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			iss, ok := CheckOverflow(tt.renderW, tt.renderH, tt.fitW, tt.fitH)
+			if ok != tt.wantIssue {
+				t.Fatalf("CheckOverflow = %v (%+v), want %v", ok, iss, tt.wantIssue)
+			}
+			if tt.wantIssue && (iss.Code != "intrinsic_overflow" || iss.Severity != "warning") {
+				t.Fatalf("unexpected issue: %+v", iss)
+			}
+
+			var rep AuditReport
+			rep.RecordOverflow(tt.renderW, tt.renderH, tt.fitW, tt.fitH)
+			res := EvaluateAssertions([]string{"no_clipping"}, rep, nil, nil, 1.0)
+			if res[0].Passed == tt.wantIssue {
+				t.Fatalf("no_clipping Passed=%v, want %v (reason=%q)", res[0].Passed, !tt.wantIssue, res[0].Reason)
+			}
+		})
+	}
+}
+
+func TestDetectLargeBlackRegionAndNoBlackBarsAssertion(t *testing.T) {
+	tests := []struct {
+		name      string
+		build     func() *image.NRGBA
+		wantIssue bool
+	}{
+		{
+			name: "dark_gray_bg_with_selection_black_bar",
+			build: func() *image.NRGBA {
+				img := makeSolidNRGBA(240, 140, color.NRGBA{R: 30, G: 30, B: 30, A: 255})
+				fillRect(img, image.Rect(16, 48, 224, 72), color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+				return img
+			},
+			wantIssue: true,
+		},
+		{
+			name: "light_bg_with_over_25pct_scattered_black",
+			build: func() *image.NRGBA {
+				img := makeSolidNRGBA(200, 100, color.NRGBA{R: 250, G: 250, B: 250, A: 255})
+				// Two 30%-wide full-height black columns = 60% of frame (> 25%).
+				fillRect(img, image.Rect(10, 0, 70, 100), color.NRGBA{R: 1, G: 1, B: 1, A: 255})
+				fillRect(img, image.Rect(120, 0, 180, 100), color.NRGBA{R: 1, G: 1, B: 1, A: 255})
+				return img
+			},
+			wantIssue: true,
+		},
+		{
+			name: "normal_dark_mode_card",
+			build: func() *image.NRGBA {
+				img := makeSolidNRGBA(240, 140, color.NRGBA{R: 30, G: 30, B: 30, A: 255})
+				fillRect(img, image.Rect(20, 20, 220, 120), color.NRGBA{R: 46, G: 48, B: 54, A: 255})
+				// Small dark icon badge (30x24 < 40% width).
+				fillRect(img, image.Rect(30, 30, 60, 54), color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+				return img
+			},
+			wantIssue: false,
+		},
+		{
+			name: "thin_black_divider_under_18px",
+			build: func() *image.NRGBA {
+				img := makeSolidNRGBA(240, 140, color.NRGBA{R: 245, G: 245, B: 245, A: 255})
+				fillRect(img, image.Rect(0, 70, 240, 74), color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+				return img
+			},
+			wantIssue: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			img := tt.build()
+			rep := Audit(img, nil, nil, 1.0, "basic")
+			_, got := hasIssueCode(rep.Issues, "large_black_region")
+			if got != tt.wantIssue {
+				t.Fatalf("large_black_region present=%v, want %v (issues=%+v)", got, tt.wantIssue, rep.Issues)
+			}
+			asserts := EvaluateAssertions([]string{"no_black_bars"}, rep, nil, nil, 1.0)
+			if asserts[0].Passed == tt.wantIssue {
+				t.Fatalf("no_black_bars Passed=%v, want %v (reason=%q)", asserts[0].Passed, !tt.wantIssue, asserts[0].Reason)
+			}
+			if tt.wantIssue && asserts[0].FailRect == nil {
+				t.Fatalf("expected no_black_bars failure to include FailRect")
+			}
+		})
+	}
+}
+
 func TestComposerFunctions(t *testing.T) {
 	p1 := makeSolidNRGBA(160, 100, color.NRGBA{R: 40, G: 60, B: 90, A: 255})
 	p2 := makeSolidNRGBA(160, 100, color.NRGBA{R: 90, G: 40, B: 60, A: 255})
