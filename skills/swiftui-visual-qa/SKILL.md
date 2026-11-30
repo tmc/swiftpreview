@@ -19,15 +19,20 @@ Compare two PNGs directly, or render a `#Preview` against a `reference_png` base
 Set `audit: true` on `render_preview` or `edit_and_render` (or `// swiftpreview:audit AA` / `AAA` in source files) to detect:
 
 - Blank frames and `ImageRenderer` yellow placeholder boxes
+- Large uniform pure-black bar/region artifacts (`large_black_region`, such as macOS selected `List` rows or segmented `Picker` black rows)
+- Intrinsic overflow/clipping (`intrinsic_overflow`) when a view's `fittingSize` exceeds the rendered frame
 - Low text/control contrast against WCAG AA (4.5:1) or AAA (7:1)
 - Undersized HIG hit targets
 - Overlapping sibling elements and out-of-bounds clipping
+
+When a view triggers `placeholder_yellow` or `large_black_region` in offscreen capture (for example `Chart3D`, segmented `Picker`, or selected `List` rows), re-render using hosted-window capture (`CaptureMode: "window"`).
 
 ## Declarative `assert` DSL
 
 Pass `assert: [...]` to `render_preview`, `edit_and_render`, or `compare_preview` (or `// swiftpreview:assert <expr>` for `swiftpreview test`):
 
-- `not_blank`, `no_placeholders`, `no_overlaps`, `no_clipping`
+- `not_blank`, `has_marks` (verifies at least 120 non-background colored pixels, catching empty `Chart3D`/RealityKit plots), `no_placeholders`, `no_black_bars`, `no_overlaps`, `no_clipping` (checks both `out_of_bounds` and `intrinsic_overflow`)
+- `colored_pixels >= 500`, `content_coverage >= 5.0` (percentage of non-background pixels; supports `>=`, `>`, `<=`, `<`)
 - `contrast >= 4.5` (supports `>=`, `>`, `<=`, `<`)
 - `text 'Submit' visible`, `role 'AXButton' exists`
 - `ssim >= 0.98`, `delta_e <= 2.0`, `changed_pct <= 0.5`, `changed_from_prev`

@@ -4,9 +4,17 @@
 
 ## Requirements
 
-macOS on Apple silicon with the Swift toolchain (Xcode or the Command Line
-Tools): `swiftpreview` drives `swiftc` to compile previews, then loads and
-hosts them from Go.
+macOS on Apple silicon (`darwin/arm64`) with the Swift toolchain (Command Line
+Tools or full Xcode): `swiftpreview` drives `swiftc` to compile previews, then
+loads and hosts them from Go.
+
+| Capability | Command Line Tools | Full Xcode |
+| --- | --- | --- |
+| `list`, `render`, `show`, `gallery`, `test`, `ctl`, `mcp`, `run_code_snippet` | Yes | Yes |
+| Offscreen & hosted-window PNG / PDF / APNG capture | Yes | Yes |
+| `ax_*` live-window tools (requires Accessibility / Screen Recording permission) | Yes | Yes |
+| `backend: "xcode"` (Xcode Previews bridge) | No | Yes |
+| `-xcode-skills` (mirror Xcode bundled skills) | No | Yes |
 
 ## Install
 
@@ -60,6 +68,40 @@ swiftpreview ctl annotations
 swiftpreview skills
 swiftpreview skills preview-rules
 ```
+
+### Multi-file previews (`-dep` and `-module`)
+
+When a preview references types or fixture data defined in sibling Swift files:
+
+```sh
+# Pass shared helper or fixture files explicitly (repeatable -dep)
+swiftpreview render -dep DesignTokens.swift -dep Fixtures.swift Card.swift
+
+# Compile an entire directory as one Swift module while rendering a target file
+swiftpreview render -module ./Sources/Cards ./Sources/Cards/Card.swift
+```
+
+Inside a Swift Package Manager project (`Package.swift`), AutoSPM automatically discovers sibling target `.swift` files and `.build/` search paths. You can also declare dependencies at the top of a preview file with `// swiftpreview:dep DesignTokens.swift`.
+
+### Offscreen vs. live-window rendering
+
+Offscreen `NSHostingView` captures (`swiftpreview render`, headless MCP) are fast and scriptable, but macOS AppKit behaves slightly differently when a view is not hosted in a key window:
+
+- **Active key appearance**: offscreen views are never the key window, so prominent buttons, toggles, and accent tints can appear slightly muted compared to `swiftpreview show`.
+- **Hosted-window capture (`CaptureMode: "window"`)**: views that rely on a real window backing store — such as `Chart3D`, segmented `Picker`, selected `List` rows (which can otherwise draw a black selection bar), or `.chartScrollableAxes` — render accurately when captured in hosted-window mode (`CaptureMode: "window"`).
+- **Window chrome & presenters**: `.toolbar` / `.navigationTitle` require window-chrome capture, and modal presenters (`.sheet`, `.popover`, `.alert`) only appear in a live hosted window rather than offscreen bitmaps.
+
+### Visual audits: CLI vs. MCP
+
+| Check | `swiftpreview render` | `swiftpreview test` | MCP (`render_preview` / `compare_preview` / `edit_and_render`) |
+| --- | --- | --- | --- |
+| Blank frame & placeholder-yellow lint (`visual_lint`) | Yes (`-json` / stderr warnings) | Yes (`// swiftpreview:audit`) | Yes |
+| Large pure-black region lint (`large_black_region`) | Yes | Yes (`no_black_bars`) | Yes |
+| Intrinsic overflow/clipping lint (`intrinsic_overflow`) | Yes (when fitting size exceeds frame) | Yes (`no_clipping`) | Yes |
+| WCAG 2.1 contrast, HIG hit targets, sibling overlaps, out-of-bounds | No (use `test` or MCP) | Yes (`// swiftpreview:audit AA\|AAA`) | Yes (`audit: true`) |
+| Declarative assertions (`not_blank`, `has_marks`, `no_black_bars`, `colored_pixels`, `content_coverage`, `contrast`, `text`, `role`, `ssim`, `delta_e`) | No | Yes (`// swiftpreview:assert`) | Yes (`assert: [...]`) |
+| Perceptual golden diff (`ssim`, `delta_e`, `changed_pct`, hotspots) | No | Yes (`-golden-dir`) | Yes (`compare_preview` / `reference_png`) |
+| Go test integration (`package previewtest`) | — | Wraps `render -json` + PNG assertions | — |
 
 ## MCP Server Configuration
 

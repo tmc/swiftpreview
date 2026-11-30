@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # Apple Silicon macOS runner (darwin/arm64; compatible with macos-15 / macos-26).
+    runs-on: macos-15
+    env:
+      GOWORK: "off"
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet
+        run: go vet -mod=readonly ./...
+
+      - name: Test
+        run: go test -mod=readonly -count=1 . ./skills/... ./internal/visualoracle/... ./previewtest/...

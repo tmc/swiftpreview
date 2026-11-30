@@ -54,11 +54,17 @@ Annotate `#Preview` files with comment pragmas so `swiftpreview test` can verify
 
 - **Hot-patch (preserves `@State`)**: changes inside `var body`, view modifiers, colors, typography, padding, spacing, helper methods, and layout adjustments.
 - **Full reload (resets `@State` cleanly)**: adding, removing, or reordering `@State` or stored properties; changing struct/enum memory layout; adding, removing, or renaming `#Preview` blocks; or changing protocol conformances.
+- **`List(selection:)` / `ForEach` `.tag` hot-patch trap**: compiling with `-enable-implicit-dynamic` (or opaque-type erasure) can cause a runtime trap when a custom `View` inside `List(selection:)` or `ForEach` uses `.tag(...)`. For offscreen/batch renders, disable hot-patching (`DisableHotPatch`) — `swiftpreview render` and `swiftpreview test` do not need live hot-patching. If a preview still traps under live `show`, move the `List(selection:)` row body into a small helper view or preview the row independently.
 
-## Framing and sizing for crisp PNG snapshots
+## Splitting fixture data via `-dep`
 
-- Set an explicit `.frame(width: ..., height: ...)` (or a fixed width with `.fixedSize(horizontal: false, vertical: true)`) and `.padding()` on the root preview view so offscreen snapshots have predictable bounds and zero edge clipping.
-- Avoid unbounded `GeometryReader` or `Spacer()` without an enclosing frame.
+Keep large mock datasets, design tokens, and shared preview helpers in separate `.swift` files and pass them with `-dep` (for example `swiftpreview render -dep DesignTokens.swift -dep Fixtures.swift Card.swift`) or `// swiftpreview:dep Fixtures.swift`. Shared dependency files are compiled and cached independently, keeping preview files focused and fast to iterate on.
+
+## Framing and sizing: `.frame(...)` vs. `-fit`
+
+- **Explicit `.frame(width: ..., height: ...)`**: preferred when you want a deterministic canvas size (for example cards, sidebars, or golden regression tests) and predictable bounds with zero edge clipping.
+- **Intrinsic sizing (`-fit`)**: measures the view's `fittingSize` and sizes the snapshot to fit. Use `-fit` for compact components whose height varies with content, or combine a fixed width with `.fixedSize(horizontal: false, vertical: true)`.
+- **Avoid unbounded views under `-fit`**: `GeometryReader`, bare `Spacer()`, and `LazyVStack` have zero or unconstrained intrinsic dimensions and can render blank or collapsed under `-fit`. Give them an explicit `.frame(width: ..., height: ...)` instead.
 - Give standalone cards an explicit surface background (for example `.background(.background)` or a defined container color) so borders and shadows read clearly in snapshots.
 
 ## Dark and light mode testing
