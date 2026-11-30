@@ -1280,11 +1280,9 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 		BackgroundRoundedRect(cardBg, 12).
 		Overlay(ui.RoundedRectangle(12).Stroke(cardBorder, 1).AllowsHitTesting(false))
 
+	// Opening a tile never starts annotating; Annotate is an explicit toggle.
 	return ui.ButtonView(card, func() {
 		g.focusedTile.Set(t.TileID)
-		if !isLive {
-			g.annotateMode.Set(true)
-		}
 		g.selRect.Set([4]float64{})
 	}).ButtonStyle(ui.ButtonStylePlain)
 }
