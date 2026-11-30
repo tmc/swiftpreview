@@ -1178,11 +1178,11 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 		agentLabel = t.TileID
 	}
 
-	var liveEntry *preview.Entry
-	isLive := false
-	if liveOn {
-		liveEntry, isLive = g.loadLiveEntry(t)
-	}
+	// Grid cards always show the PNG snapshot. Only the focused inspector
+	// mounts a live preview: with many TimelineView-driven previews mounted
+	// at once the main thread stalled in CA::Transaction::push, and every
+	// mounted dylib is one more chance to crash the gallery.
+	isLive := liveOn && strings.TrimSpace(t.DylibPath) != ""
 
 	headerItems := []ui.Viewable{
 		ui.Text(agentLabel).
@@ -1207,7 +1207,8 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 				ForegroundStyle(ui.ColorGreen).
 				PaddingEdges(ui.EdgeHorizontal, 6).
 				PaddingEdges(ui.EdgeVertical, 1).
-				BackgroundRoundedRect(ui.ColorGreen.Opacity(0.16), 5),
+				BackgroundRoundedRect(ui.ColorGreen.Opacity(0.16), 5).
+				Help("Open this tile to interact with the live preview"),
 		)
 	}
 	headerItems = append(headerItems,
@@ -1217,19 +1218,7 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 
 	var thumb ui.View
 	var imgRect [4]float64
-	if isLive {
-		placeholderBg := ui.ColorGray.Opacity(0.10)
-		if dark {
-			placeholderBg = ui.ColorWhite.Opacity(0.05)
-		}
-		imgRect = [4]float64{0, 0, thumbW, thumbH}
-		thumb = liveEntry.View().
-			FrameSize(thumbW, thumbH).
-			BackgroundRoundedRect(placeholderBg, 8).
-			Clipped()
-	} else {
-		thumb, imgRect = scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
-	}
+	thumb, imgRect = scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
 	if len(cursors) > 0 {
 		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, thumbW, thumbH, imgRect), ui.AlignTopLeading)
 	}
