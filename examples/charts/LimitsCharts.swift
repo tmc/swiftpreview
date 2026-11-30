@@ -101,8 +101,12 @@ private final class FrameClock {
         return max(0, now.timeIntervalSince(start))
     }
 
+    // fpsLabel pads to three digits with figure spaces (U+2007), which
+    // match digit width under monospacedDigit, so the badge keeps its width
+    // as the rate crosses 10 or 100.
     var fpsLabel: String {
-        fps == 0 ? "– fps" : "\(Int(fps.rounded())) fps"
+        let n = fps == 0 ? "–" : String(Int(fps.rounded()))
+        return String(repeating: "\u{2007}", count: max(0, 3 - n.count)) + n + " fps"
     }
 }
 
