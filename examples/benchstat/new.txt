@@ -1,0 +1,68 @@
+goos: darwin
+goarch: arm64
+pkg: benchdemo
+cpu: Apple M4 Max
+BenchmarkConcat/n=16-16   	 1623394	       311.4 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1076510	       514.7 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1000000	       177.8 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1000000	       281.5 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1000000	       337.0 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1000000	       494.7 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1490883	       524.6 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=16-16   	 1000000	       571.2 ns/op	      16 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	  122683	      4197 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	  111925	      3569 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	  114261	      4080 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	  139344	      5268 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	   97363	      2987 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	   69816	      4579 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	   97140	      3495 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=256-16  	  157207	      4200 ns/op	     256 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    9938	     72057 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    8824	     94174 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    3832	     45106 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    7287	     51814 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    9129	     68434 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    6998	    109764 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    9022	    132188 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkConcat/n=4096-16 	    6510	    114237 ns/op	    4096 B/op	       1 allocs/op
+BenchmarkJSONEncode-16    	  150435	      8775 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  205525	      6271 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  188527	      7098 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	   85796	      2045 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  168722	      6177 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  202554	      4447 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  163668	      5006 ns/op	     128 B/op	       2 allocs/op
+BenchmarkJSONEncode-16    	  201182	      4571 ns/op	     128 B/op	       2 allocs/op
+BenchmarkSort/n=100-16    	   51788	      6119 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  115596	      8752 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	   69331	     11705 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  107487	      8965 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  116238	     10881 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  104679	     11227 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  115833	     10093 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=100-16    	  112534	     11303 ns/op	       0 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   6444393 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   6503813 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   5678063 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   4528881 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   3180862 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   3369928 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	     100	   4642462 ns/op	    1638 B/op	       0 allocs/op
+BenchmarkSort/n=10000-16  	      80	   2502831 ns/op	    2048 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 7735342	       109.6 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 6462919	       185.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 1000000	       269.4 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 1000000	       209.7 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 3579974	       146.5 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 6814502	       164.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 3308162	        77.30 ns/op	       0 B/op	       0 allocs/op
+BenchmarkMapLookup-16     	 1654526	       118.8 ns/op	       0 B/op	       0 allocs/op
+BenchmarkCopy-16    	   41356	     19271 ns/op	3400.78 MB/s
+BenchmarkCopy-16    	   15816	     18409 ns/op	3560.05 MB/s
+BenchmarkCopy-16    	   16011	     22926 ns/op	2858.55 MB/s
+BenchmarkCopy-16    	   10000	     33569 ns/op	1952.29 MB/s
+BenchmarkCopy-16    	   10000	     12037 ns/op	5444.75 MB/s
+BenchmarkCopy-16    	   10000	     13868 ns/op	4725.65 MB/s
+BenchmarkCopy-16    	   13490	     12190 ns/op	5376.16 MB/s
+BenchmarkCopy-16    	   13533	     13968 ns/op	4691.73 MB/s
