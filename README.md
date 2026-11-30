@@ -125,16 +125,17 @@ The go-sdk rejects methods it does not know, so `skills/list` and `skills/get` a
 
 ## Examples
 
-Examples live on their own branches, each built on the current core:
+The examples live on the `examples` branch, built on the current core:
 
-| Branch | Contents |
+| Directory | Contents |
 | --- | --- |
-| `example/charts` | Swift Charts previews: product charts, API limits, generative and simulation charts |
-| `example/agentui` | SwiftUI ports of the shadcn/ui AI Elements, and an agent session built from them |
-| `example/showcase` | Animated Canvas and TimelineView previews |
-| `example/benchstat` | benchstat output and an agent trajectory rendered as previews |
+| `examples/charts` | Swift Charts previews: product charts, API limits, generative and simulation charts |
+| `examples/agentui` | SwiftUI ports of the shadcn/ui AI Elements |
+| `examples/agentsession` | An agent session rendered with agentui |
+| `examples/showcase` | Animated Canvas and TimelineView previews |
+| `examples/benchstat` | benchstat output and an agent trajectory rendered as previews |
 
 ```sh
-git checkout example/charts
+git switch examples
 swiftpreview list examples/charts/*.swift
 ```
