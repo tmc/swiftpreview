@@ -458,6 +458,8 @@ func runRender(args []string) error {
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
 	asJSON := fs.Bool("json", false, "output JSON")
+	galleryTile := fs.String("gallery-tile", "", "publish each rendered preview to the running gallery as a live tile with this ID (suffixed -<index> when several previews render)")
+	agentID := fs.String("agent-id", "", "agent identity shown on gallery tiles published with -gallery-tile")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -800,6 +802,16 @@ func runRender(args []string) error {
 				}
 			}
 			results = append(results, item)
+		}
+
+		if *galleryTile != "" {
+			if err := publishGalleryTiles(*galleryTile, *agentID, files, b.DylibPath, compileMS, results); err != nil {
+				defer func() {
+					if retErr == nil {
+						retErr = err
+					}
+				}()
+			}
 		}
 
 		if *asJSON {
@@ -1315,4 +1327,61 @@ func sanitizeName(name string) string {
 		return "preview"
 	}
 	return s
+}
+
+// publishGalleryTiles upserts one live gallery tile per rendered preview,
+// carrying the compiled dylib so the gallery can mount it interactively.
+// The tile ID is id for a single preview and id-<index> for several.
+func publishGalleryTiles(id, agentID string, files []string, dylib string, compileMS int64, results []cliRenderedPreview) error {
+	results = previewsIn(files, results)
+	file := files[0]
+	var errs []error
+	for _, r := range results {
+		tileID := id
+		if len(results) > 1 {
+			tileID = fmt.Sprintf("%s-%d", id, r.Index)
+		}
+		tile := GalleryTile{
+			TileID:       tileID,
+			AgentID:      agentID,
+			Component:    r.Name,
+			File:         file,
+			PNGPath:      r.PNGPath,
+			DylibPath:    dylib,
+			PreviewIndex: r.Index,
+			PreviewName:  r.Name,
+			CompileMS:    compileMS,
+			RenderMS:     r.RenderMS,
+			ErrorSummary: r.Error,
+		}
+		if r.Error != "" {
+			tile.DylibPath = ""
+		}
+		resp, err := ctlTileUpsert("", tile)
+		if err == nil && !resp.OK {
+			err = errors.New(resp.Error)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("render: publish gallery tile %s: %w", tileID, err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// previewsIn returns the results declared in files, dropping previews that
+// -dep files declare: a dependency's previews are not the tiles being
+// published. Results without a location are kept.
+func previewsIn(files []string, results []cliRenderedPreview) []cliRenderedPreview {
+	names := make(map[string]bool)
+	for _, f := range files {
+		names[filepath.Base(f)] = true
+	}
+	var out []cliRenderedPreview
+	for _, r := range results {
+		file, _, _ := strings.Cut(r.Location, ":")
+		if r.Location == "" || names[filepath.Base(file)] {
+			out = append(out, r)
+		}
+	}
+	return out
 }
