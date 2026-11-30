@@ -29,26 +29,38 @@ struct ChainOfThoughtStep: Identifiable {
 enum ChainOfThoughtState { case pending, running, done, error }
 
 /// ChainOfThoughtStepLine renders one step. Steps with output (a log or
-/// search results) open into it once they are done.
+/// search results) grow open into it once they are done; the icon, title
+/// and color tween as the step moves between states.
 struct ChainOfThoughtStepLine: View {
     var step: ChainOfThoughtStep
     var state: ChainOfThoughtState
     var isOpen: Binding<Bool>? = nil
+    @State private var localOpen = true
 
     var body: some View {
-        if state == .done, hasContent {
-            TraceCollapsible(defaultOpen: true, isOpen: isOpen) {
+        Group {
+            if hasContent {
+                // One structure for every state, so the output grows in
+                // (HeightCollapse) rather than popping when the step ends.
+                TraceCollapsible(isOpen: openBinding) {
+                    line
+                } content: {
+                    ChainOfThoughtDetail(detail: step.detail)
+                }
+            } else if state == .done, case .link = step.detail {
+                Button {} label: { line }
+                    .buttonStyle(.pressable)
+                    .traceHoverable()
+            } else {
                 line
-            } content: {
-                ChainOfThoughtDetail(detail: step.detail)
             }
-        } else if state == .done, case .link = step.detail {
-            Button {} label: { line }
-                .buttonStyle(.plain)
-                .traceHoverable()
-        } else {
-            line
         }
+        .animation(Motion.tween, value: state)
+    }
+
+    private var openBinding: Binding<Bool> {
+        Binding(get: { state == .done && (isOpen?.wrappedValue ?? localOpen) },
+                set: { v in if let isOpen { isOpen.wrappedValue = v } else { localOpen = v } })
     }
 
     private var hasContent: Bool {
@@ -61,15 +73,18 @@ struct ChainOfThoughtStepLine: View {
     private var line: some View {
         TraceLine(status: status) {
             TraceIcon {
-                if state == .running {
-                    Spinner(size: 14)
-                } else {
-                    Image(systemName: state == .error ? "exclamationmark.circle" : step.systemImage)
-                }
+                ChainOfThoughtIcon(running: state == .running,
+                                   systemImage: state == .error ? "exclamationmark.circle" : step.systemImage,
+                                   failed: state == .error)
             }
             TraceTitle(title)
-            if state == .done, let d = step.description { TraceDescription(d) }
-            if state == .done, case .link = step.detail { TraceIcon("arrow.up.right", trailing: true) }
+                .contentTransition(.opacity)
+            if state == .done, let d = step.description {
+                TraceDescription(d).transition(.opacity)
+            }
+            if state == .done, case .link = step.detail {
+                TraceIcon("arrow.up.right", trailing: true).transition(.opacity)
+            }
         }
     }
 
@@ -87,6 +102,34 @@ struct ChainOfThoughtStepLine: View {
         case .running, .pending: step.running
         case .error: step.failed ?? step.done
         case .done: step.done
+        }
+    }
+}
+
+/// ChainOfThoughtIcon swaps the spinner for the step's symbol (scale and
+/// fade), morphs between symbols, and bounces once when a step succeeds.
+struct ChainOfThoughtIcon: View {
+    var running: Bool
+    var systemImage: String
+    var failed = false
+    @State private var finished = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if running {
+                Spinner(size: 14).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: systemImage)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .symbolEffect(.bounce, options: .speed(1.2), value: finished)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: running)
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: systemImage)
+        .onChange(of: running) { _, r in
+            if !r && !failed && !reduceMotion { finished += 1 }
         }
     }
 }
@@ -113,8 +156,9 @@ struct ChainOfThoughtSources: View {
 
     var body: some View {
         FlowLayout(spacing: 6) {
-            ForEach(hosts, id: \.self) { host in
+            ForEach(Array(hosts.enumerated()), id: \.element) { i, host in
                 Badge(host, variant: .secondary)
+                    .staggeredAppear(index: i)
             }
         }
     }
@@ -142,23 +186,25 @@ struct ChainOfThought: View {
             TraceCollapsible(isOpen: openBinding) {
                 TraceLine(status: summaryStatus) {
                     TraceIcon {
-                        if running {
-                            Spinner(size: 14)
-                        } else {
-                            Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle")
-                        }
+                        ChainOfThoughtIcon(running: running,
+                                           systemImage: failed ? "exclamationmark.circle" : "checkmark.circle",
+                                           failed: failed)
                     }
                     TraceTitle(running ? runningVerb : "\(verb) in \(visible.count) steps")
+                        .numericRoll(visible.count)
                 }
             } content: {
                 Trace {
                     ForEach(visible, id: \.offset) { item in
                         ChainOfThoughtStepLine(step: item.element, state: states[item.offset],
                                                isOpen: stepBinding(item.element.id))
+                            .appearTransition()
                     }
                 }
+                .animation(Motion.gentle, value: visible.count)
             }
         }
+        .animation(Motion.tween, value: running)
     }
 
     private var visible: [(offset: Int, element: ChainOfThoughtStep)] {
@@ -185,12 +231,14 @@ struct ChainOfThought: View {
 struct ChainOfThoughtChat<Steps: View>: View {
     var prompt: String
     var answer: String
+    var streaming: Bool
     var steps: Steps
     @Environment(\.theme) private var theme
 
-    init(prompt: String, answer: String, @ViewBuilder steps: () -> Steps) {
+    init(prompt: String, answer: String, streaming: Bool = false, @ViewBuilder steps: () -> Steps) {
         self.prompt = prompt
         self.answer = answer
+        self.streaming = streaming
         self.steps = steps()
     }
 
@@ -201,13 +249,54 @@ struct ChainOfThoughtChat<Steps: View>: View {
             }
             steps
             if !answer.isEmpty {
-                Text(AttributedString.inlineMarkdown(answer))
+                ChainOfThoughtStreamingText(markdown: answer, streaming: streaming)
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
+                    .appearTransition()
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .animation(Motion.gentle, value: answer.isEmpty)
+    }
+}
+
+/// ChainOfThoughtStreamingText is inline markdown that, while streaming, draws its
+/// last word faded and ends in a softly pulsing caret, so new words seem
+/// to fade in. Under Reduce Motion the caret holds still.
+struct ChainOfThoughtStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    var size: TextSize = .sm
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(AttributedString.inlineMarkdown(markdown, size: size)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let split = markdown.lastIndex(where: { $0 == " " || $0 == "\n" })
+        let head = split.map { String(markdown[...$0]) } ?? ""
+        let tail = split.map { String(markdown[markdown.index(after: $0)...]) } ?? markdown
+        let fresh = Text(AttributedString.inlineMarkdown(tail, size: size)).foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(AttributedString.inlineMarkdown(head, size: size)))\(fresh)\(mark)")
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
     }
 }
 
@@ -252,7 +341,7 @@ private let raceSteps: [ChainOfThoughtStep] = [
 /// ChainOfThoughtStream plays the demo: steps start one at a time, each
 /// running then done, then the summary closes into "Researched in N steps"
 /// and the answer streams in. Replay restarts it.
-private struct ChainOfThoughtStream: View {
+struct ChainOfThoughtStream: View {
     var prompt: String
     var steps: [ChainOfThoughtStep]
     var answer: String
@@ -261,6 +350,7 @@ private struct ChainOfThoughtStream: View {
     @State private var start = Date()
     @State private var run = 0
     @State private var played = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let stepTime = 1.2
 
@@ -274,11 +364,18 @@ private struct ChainOfThoughtStream: View {
             HStack {
                 Spacer()
                 Button {
-                    start = Date()
-                    run += 1
-                    played = true
+                    withMotion(Motion.smooth) {
+                        start = Date()
+                        run += 1
+                        played = true
+                    }
                 } label: {
-                    Label("Replay", systemImage: "arrow.counterclockwise")
+                    Label {
+                        Text("Replay")
+                    } icon: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .symbolEffect(.rotate.counterClockwise, options: .speed(2), value: reduceMotion ? 0 : run)
+                    }
                 }
                 .buttonStyle(.shadcn(.ghost, size: .sm))
             }
@@ -297,11 +394,13 @@ private struct ChainOfThoughtStream: View {
     private func frame(at t: Double, cycle: Int) -> some View {
         let done = Double(steps.count) * stepTime
         let a = min(max((t - done - 0.3) / 1.4, 0), 1)
-        return ChainOfThoughtChat(prompt: prompt, answer: prefix(answer, a)) {
+        return ChainOfThoughtChat(prompt: prompt, answer: prefix(answer, a), streaming: a > 0 && a < 1) {
             ChainOfThought(steps: steps, states: states(at: t),
                            defaultOpen: settled ? true : nil, active: t < done)
                 .id(run * 1000 + cycle)
+                .transition(.opacity)
         }
+        .animation(Motion.smooth, value: run * 1000 + cycle)
     }
 
     private func states(at t: Double) -> [ChainOfThoughtState] {

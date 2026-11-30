@@ -49,6 +49,7 @@ struct ModelSelectorMenu: View {
     var variant: ButtonVariant
     var highlighted: String?
     private var open: OpenState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(prefix: String? = nil, groups: [ModelSelectorGroup], width: CGFloat = 192,
          selection: Binding<String>, variant: ButtonVariant = .outline,
@@ -68,10 +69,11 @@ struct ModelSelectorMenu: View {
 
     var body: some View {
         Button(action: open.toggle) {
-            ModelSelectorTriggerLabel(prefix: prefix, title: current)
+            ModelSelectorTriggerLabel(prefix: prefix, title: current, isOpen: open.isOpen)
         }
         .buttonStyle(.shadcn(variant, size: .sm))
-        .background(open.isOpen && variant == .ghost ? ModelSelectorOpenFill() : nil)
+        .background { ModelSelectorOpenFill().opacity(open.isOpen && variant == .ghost ? 1 : 0) }
+        .animation(Motion.hover, value: open.isOpen)
         .help(prefix.map { "\($0): \(current)" } ?? "Model: \(current)")
         .overlay(alignment: .bottomLeading) {
             Color.clear
@@ -90,40 +92,62 @@ struct ModelSelectorMenu: View {
             }
             .padding(.top, 4)
             .fixedSize()
-            .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .topLeading)))
+            .transition(ModelSelectorMenuTransition.make(reduceMotion: reduceMotion))
         }
     }
 }
 
-private struct ModelSelectorOpenFill: View {
+/// ModelSelectorMenuTransition drops a menu 4pt from its trigger while it
+/// scales up from 96% and fades; with Reduce Motion it only fades.
+enum ModelSelectorMenuTransition {
+    static func make(reduceMotion: Bool) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: -4)).combined(with: .scale(scale: 0.96, anchor: .topLeading)),
+            removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
+    }
+}
+
+struct ModelSelectorOpenFill: View {
     @Environment(\.theme) private var theme
     var body: some View {
         RoundedRectangle(cornerRadius: Theme.radiusMD).fill(theme.muted)
     }
 }
 
-private struct ModelSelectorTriggerLabel: View {
+/// ModelSelectorTriggerLabel is the trigger's text and chevron. The chevron
+/// flips while the menu is open and a new choice crossfades in.
+struct ModelSelectorTriggerLabel: View {
     var prefix: String?
     var title: String
+    var isOpen = false
     @Environment(\.theme) private var theme
 
     var body: some View {
         HStack(spacing: 5) {
             if let prefix { Text(prefix).foregroundStyle(theme.mutedForeground) }
             Text(title)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                .contentTransition(.opacity)
+                .animation(Motion.snappy, value: title)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .rotationEffect(.degrees(isOpen ? 180 : 0))
+                .animation(Motion.smooth, value: isOpen)
         }
     }
 }
 
 /// ModelSelectorMenuContent is the popover: group labels, radio items with
-/// a trailing check, and separators between groups.
+/// a trailing check, and separators between groups. Items cascade in as it
+/// opens, and the highlight slides from item to item under the pointer.
 struct ModelSelectorMenuContent: View {
     var groups: [ModelSelectorGroup]
     var width: CGFloat
     var selection: String
     var highlighted: String?
     var choose: (String) -> Void
+    @State private var hovered: String?
+    @Namespace private var highlight
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -131,23 +155,38 @@ struct ModelSelectorMenuContent: View {
             ForEach(groups.indices, id: \.self) { i in
                 if i > 0 { Separator().padding(.vertical, 4).padding(.horizontal, -4) }
                 ModelSelectorMenuLabel(text: groups[i].label)
-                ForEach(groups[i].options) { option in
-                    ModelSelectorMenuItem(title: option.name, selected: option.id == selection,
-                                          highlighted: option.id == highlighted) {
-                        choose(option.id)
-                    }
+                    .staggeredAppear(index: row(i, 0) - 1)
+                ForEach(Array(groups[i].options.enumerated()), id: \.element.id) { j, option in
+                    item(option)
+                        .staggeredAppear(index: row(i, j))
                 }
             }
         }
+        .animation(Motion.snappy, value: hovered)
         .padding(4)
         .frame(width: width, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.radius).fill(theme.popover))
         .hairline(radius: Theme.radius, color: theme.foreground.opacity(0.1))
         .shadow(color: .black.opacity(theme.isDark ? 0.4 : 0.1), radius: 6, y: 3)
     }
+
+    private func item(_ option: ModelSelectorOption) -> some View {
+        ModelSelectorMenuItem(title: option.name, selected: option.id == selection,
+                              highlighted: option.id == (hovered ?? highlighted), highlight: highlight,
+                              onHover: { h in
+                                  if h { hovered = option.id } else if hovered == option.id { hovered = nil }
+                              }) {
+            choose(option.id)
+        }
+    }
+
+    // row is the item's position in the whole menu, labels included, for the stagger.
+    private func row(_ group: Int, _ item: Int) -> Int {
+        groups.prefix(group).reduce(0) { $0 + $1.options.count + 1 } + item + 1
+    }
 }
 
-private struct ModelSelectorMenuLabel: View {
+struct ModelSelectorMenuLabel: View {
     var text: String
     @Environment(\.theme) private var theme
 
@@ -160,13 +199,18 @@ private struct ModelSelectorMenuLabel: View {
     }
 }
 
-private struct ModelSelectorMenuItem: View {
+/// ModelSelectorMenuItem is a radio item. The highlight behind it is one
+/// shape shared by the menu (matchedGeometryEffect), so it slides between
+/// items; the check scales in when the item is chosen.
+struct ModelSelectorMenuItem: View {
     var title: String
     var selected: Bool
     var highlighted: Bool
+    var highlight: Namespace.ID
+    var onHover: (Bool) -> Void = { _ in }
     var action: () -> Void
     @Environment(\.theme) private var theme
-    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -175,18 +219,26 @@ private struct ModelSelectorMenuItem: View {
                 Spacer(minLength: 8)
                 Image(systemName: "checkmark")
                     .font(.system(size: 11, weight: .semibold))
+                    .scaleEffect(selected || reduceMotion ? 1 : 0.5)
                     .opacity(selected ? 1 : 0)
+                    .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: selected)
             }
             .foregroundStyle(theme.foreground)
             .padding(.leading, 6)
             .padding(.trailing, 8)
             .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: Theme.radiusMD)
-                .fill(hovering || highlighted ? theme.accent : .clear))
+            .background {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: Theme.radiusMD)
+                        .fill(theme.accent)
+                        .matchedGeometryEffect(id: "highlight", in: highlight)
+                        .transition(.opacity)
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .buttonStyle(.pressable)
+        .onHover(perform: onHover)
     }
 }
 
@@ -217,7 +269,7 @@ struct ModelSelector: View {
 
 /// ModelSelectorComposer is the docs demo: a text area with an attach
 /// button, the two menus and a send button in its footer.
-private struct ModelSelectorComposer: View {
+struct ModelSelectorComposer: View {
     var text = ""
     var model = "gpt-5"
     var effort = "medium"
@@ -234,7 +286,9 @@ private struct ModelSelectorComposer: View {
     }
 }
 
-private struct ModelSelectorComposerBody: View {
+/// ModelSelectorComposerBody is the composer's chrome. Its border tweens to
+/// the ring color and a focus ring grows in while the field is focused.
+struct ModelSelectorComposerBody: View {
     @State var text: String
     @State var model: String
     @State var effort: String
@@ -265,6 +319,8 @@ private struct ModelSelectorComposerBody: View {
             RoundedRectangle(cornerRadius: Theme.radius)
                 .fill(theme.isDark ? Color.white.opacity(0.045) : theme.background)
                 .strokeBorder(focused ? theme.ring : theme.input, lineWidth: 1)
+                .focusRing(focused)
+                .animation(Motion.hover, value: focused)
         }
         .background { if openMenu != nil { dismissCatcher } }
     }
@@ -273,7 +329,7 @@ private struct ModelSelectorComposerBody: View {
     private var dismissCatcher: some View {
         Color.black.opacity(0.001)
             .frame(width: 2400, height: 2400)
-            .onTapGesture { withAnimation(.easeOut(duration: 0.12)) { openMenu = nil } }
+            .onTapGesture { withMotion(Motion.snappy) { openMenu = nil } }
     }
 
     @ViewBuilder private var footer: some View {
@@ -307,12 +363,13 @@ private struct ModelSelectorComposerBody: View {
 
     private func send() {
         guard canSend else { return }
-        text = ""
+        withMotion(Motion.snappy) { text = "" }
     }
 }
 
-/// ModelSelectorRoundButtonStyle is the 32pt rounded-full icon button.
-private struct ModelSelectorRoundButtonStyle: ButtonStyle {
+/// ModelSelectorRoundButtonStyle is the 32pt rounded-full icon button. It
+/// presses in on the snappy spring and fades its fill on hover.
+struct ModelSelectorRoundButtonStyle: ButtonStyle {
     var filled: Bool
 
     func makeBody(configuration: Configuration) -> some View {
@@ -320,7 +377,7 @@ private struct ModelSelectorRoundButtonStyle: ButtonStyle {
     }
 }
 
-private struct ModelSelectorRoundButton: View {
+struct ModelSelectorRoundButton: View {
     let label: ButtonStyleConfiguration.Label
     let pressed: Bool
     let filled: Bool
@@ -336,9 +393,11 @@ private struct ModelSelectorRoundButton: View {
             .background(Circle().fill(fill))
             .overlay(Circle().strokeBorder(filled ? .clear : (theme.isDark ? theme.input : theme.border)))
             .contentShape(Circle())
-            .offset(y: pressed ? 1 : 0)
+            .pressScale(pressed, scale: 0.94)
             .opacity(isEnabled ? 1 : 0.5)
             .onHover { hovering = $0 }
+            .animation(Motion.hover, value: hovering)
+            .animation(Motion.tween, value: isEnabled)
     }
 
     private var fill: Color {

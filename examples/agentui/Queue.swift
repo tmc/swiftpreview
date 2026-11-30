@@ -7,7 +7,7 @@
 import SwiftUI
 
 /// QueueTodoStatus is a todo's status as the agent writes it.
-enum QueueTodoStatus { case pending, inProgress, completed }
+enum QueueTodoStatus: Equatable { case pending, inProgress, completed }
 
 /// QueueTodo is one entry in the agent's todo list.
 struct QueueTodo: Identifiable {
@@ -46,29 +46,71 @@ struct QueueTodoLine: View {
     private var line: some View {
         // The in-progress todo shimmers only while the chat streams.
         TraceLine(status: todo.status == .inProgress && streaming ? .running : nil) {
-            TraceIcon(todo.systemImage)
+            TraceIcon { QueueTodoIcon(todo: todo, streaming: streaming) }
             TraceTitle(todo.title)
         }
     }
 }
 
+/// QueueTodoIcon is a todo's status symbol. It morphs with a replace
+/// effect when the status changes, pulses while the todo is in progress
+/// and the chat streams, and bounces once when a todo completes in place.
+/// QueueList moves a completed todo to its own section, where it fades in
+/// as a new row instead.
+struct QueueTodoIcon: View {
+    var todo: QueueTodo
+    var streaming: Bool
+    @State private var completions = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: todo.systemImage)
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.pulse, options: .repeating,
+                          isActive: todo.status == .inProgress && streaming && !reduceMotion)
+            .symbolEffect(.bounce, value: completions)
+            .animation(Motion.snappy, value: todo.status)
+            .onChange(of: todo.status) { _, s in
+                if s == .completed && !reduceMotion { completions += 1 }
+            }
+    }
+}
+
+/// QueueSectionLabel is a section's trigger: an icon and a count whose
+/// digits roll as todos move between sections.
+struct QueueSectionLabel: View {
+    var count: Int
+    var noun: String
+    var systemImage: String
+
+    var body: some View {
+        TraceLine {
+            TraceIcon(systemImage)
+            Text("\(count) \(noun)").numericRoll(count)
+        }
+    }
+}
+
 /// QueueSection is one collapsible section: a count label over its todos.
+/// It follows defaultOpen until the user opens or closes it, so a section
+/// that should open (Completed, once nothing is left to do) slides open.
 struct QueueSection: View {
-    var label: String
+    var noun: String
     var systemImage: String
     var todos: [QueueTodo]
     var streaming: Bool
     var defaultOpen: Bool
+    @State private var open: Bool?
 
     var body: some View {
-        TraceCollapsible(defaultOpen: defaultOpen) {
-            TraceLine {
-                TraceIcon(systemImage)
-                TraceTitle(label)
-            }
+        TraceCollapsible(isOpen: Binding(get: { open ?? defaultOpen }, set: { open = $0 })) {
+            QueueSectionLabel(count: todos.count, noun: noun, systemImage: systemImage)
         } content: {
             Trace {
-                ForEach(todos) { QueueTodoLine(todo: $0, streaming: streaming) }
+                ForEach(Array(todos.enumerated()), id: \.element.id) { i, todo in
+                    QueueTodoLine(todo: todo, streaming: streaming)
+                        .staggeredAppear(index: i)
+                }
             }
         }
     }
@@ -86,13 +128,14 @@ struct QueueList: View {
         let done = todos.filter { $0.status == .completed }
         Trace {
             if !open.isEmpty {
-                QueueSection(label: "\(open.count) to do", systemImage: "checklist.unchecked",
+                QueueSection(noun: "to do", systemImage: "checklist.unchecked",
                              todos: open, streaming: streaming, defaultOpen: true)
+                    .appearTransition()
             }
             if !done.isEmpty {
-                QueueSection(label: "\(done.count) completed", systemImage: "checklist.checked",
+                QueueSection(noun: "completed", systemImage: "checklist.checked",
                              todos: done, streaming: streaming, defaultOpen: completedOpen || open.isEmpty)
-                    .id(done.count) // reopen when the list finishes
+                    .appearTransition()
             }
         }
     }
@@ -119,7 +162,7 @@ private let queuePrompt = "Switch the server to structured logging."
 private let queueReply = "The server logs with `slog` now. Each request gets an `X-Request-ID` and one log line with its status and duration."
 
 /// QueueChat lays out a user prompt, the queue and the agent's reply.
-private struct QueueChat<Content: View>: View {
+struct QueueChat<Content: View>: View {
     var prompt: String
     var reply: String?
     let content: Content
@@ -140,14 +183,14 @@ private struct QueueChat<Content: View>: View {
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
+                    .appearTransition()
             }
         }
     }
 }
 
 /// QueueDemo replays the agent working through its todos.
-private struct QueueDemo: View {
+struct QueueDemo: View {
     @State private var done = loggingTodos.count
     @State private var player: Task<Void, Never>?
 
@@ -171,12 +214,12 @@ private struct QueueDemo: View {
 
     private func replay() {
         player?.cancel()
-        done = 0
+        withMotion(Motion.smooth) { done = 0 }
         player = Task {
             for i in 1...loggingTodos.count {
                 try? await Task.sleep(for: .milliseconds(1200))
                 if Task.isCancelled { return }
-                withAnimation(.easeInOut(duration: 0.2)) { done = i }
+                withMotion(Motion.smooth) { done = i }
             }
         }
     }
@@ -195,25 +238,30 @@ private let describedTodos = [
 ]
 
 /// QueueDescriptionsDemo opens the first described todo so its text shows.
-private struct QueueDescriptionsDemo: View {
+struct QueueDescriptionsDemo: View {
     var body: some View {
         let open = describedTodos.filter { $0.status != .completed }
         let done = describedTodos.filter { $0.status == .completed }
         Trace {
             TraceCollapsible(defaultOpen: true) {
-                TraceLine { TraceIcon("checklist.unchecked"); TraceTitle("\(open.count) to do") }
+                QueueSectionLabel(count: open.count, noun: "to do", systemImage: "checklist.unchecked")
             } content: {
                 Trace {
                     TraceCollapsible(defaultOpen: true) {
-                        TraceLine { TraceIcon(open[0].systemImage); TraceTitle(open[0].title) }
+                        TraceLine {
+                            TraceIcon { QueueTodoIcon(todo: open[0], streaming: false) }
+                            TraceTitle(open[0].title)
+                        }
                     } content: {
                         Text(AttributedString.inlineMarkdown(open[0].description ?? ""))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    ForEach(open.dropFirst()) { QueueTodoLine(todo: $0, streaming: false) }
+                    ForEach(Array(open.dropFirst().enumerated()), id: \.element.id) { i, todo in
+                        QueueTodoLine(todo: todo, streaming: false).staggeredAppear(index: i + 1)
+                    }
                 }
             }
-            QueueSection(label: "\(done.count) completed", systemImage: "checklist.checked",
+            QueueSection(noun: "completed", systemImage: "checklist.checked",
                          todos: done, streaming: false, defaultOpen: false)
         }
     }

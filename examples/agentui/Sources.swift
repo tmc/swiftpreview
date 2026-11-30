@@ -38,20 +38,27 @@ struct SourcesList: View {
     var sources: [SourcesLink]
     var defaultOpen = true
     var status: TraceStatus?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Trace {
             TraceCollapsible(defaultOpen: defaultOpen) {
                 TraceLine(status: status) {
                     TraceIcon("globe")
+                        .symbolEffect(.pulse, options: .repeating, isActive: status == .running && !reduceMotion)
                     TraceTitle(count)
+                        .numericRoll(sources.count)
                 }
             } content: {
                 Trace {
-                    ForEach(sources) { SourcesLinkRow(source: $0) }
+                    ForEach(Array(sources.enumerated()), id: \.element.id) { i, s in
+                        SourcesLinkRow(source: s)
+                            .staggeredAppear(index: i)
+                    }
                 }
             }
         }
+        .animation(Motion.gentle, value: sources.count)
     }
 
     private var count: String {
@@ -60,7 +67,8 @@ struct SourcesList: View {
 }
 
 /// SourcesLinkRow is one source: its title and a trailing arrow,
-/// lit on hover, opening the URL in the browser.
+/// lit on hover (the arrow nudges toward the corner), opening the URL in
+/// the browser. It presses in like a button.
 struct SourcesLinkRow: View {
     var source: SourcesLink
 
@@ -68,14 +76,27 @@ struct SourcesLinkRow: View {
         Link(destination: source.url) {
             TraceLine {
                 TraceTitle(source.label)
-                TraceIcon("arrow.up.right", trailing: true)
+                TraceIcon(trailing: true) { SourcesArrow() }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .traceHoverable()
         .help(source.url.absoluteString)
         .accessibilityHint("Opens in a new tab")
+    }
+}
+
+/// SourcesArrow is the outbound arrow; it nudges up and right while its
+/// row is hovered.
+struct SourcesArrow: View {
+    @Environment(\.traceHighlighted) private var highlighted
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: "arrow.up.right")
+            .offset(x: highlighted && !reduceMotion ? 1.5 : 0, y: highlighted && !reduceMotion ? -1.5 : 0)
+            .animation(Motion.snappy, value: highlighted)
     }
 }
 
@@ -92,7 +113,7 @@ struct SourcesReply: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if shownTokens > 0 {
-                Text(AttributedString.inlineMarkdown(text))
+                SourcesStreamingText(markdown: text, streaming: shownTokens < tokens.count)
                     .lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -100,14 +121,54 @@ struct SourcesReply: View {
                 SourcesList(sources: Array(sources.prefix(shownSources)),
                             defaultOpen: defaultOpen,
                             status: streaming ? .running : nil)
-                    .transition(.opacity)
+                    .appearTransition()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Motion.gentle, value: shownSources > 0)
     }
 
     private var text: String {
         tokens.prefix(shownTokens).joined(separator: " ")
+    }
+}
+
+/// SourcesStreamingText is inline markdown that, while streaming, draws its
+/// last word faded and ends in a softly pulsing caret, so new words seem
+/// to fade in. Under Reduce Motion the caret holds still.
+struct SourcesStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    var size: TextSize = .sm
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(AttributedString.inlineMarkdown(markdown, size: size)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let split = markdown.lastIndex(where: { $0 == " " || $0 == "\n" })
+        let head = split.map { String(markdown[...$0]) } ?? ""
+        let tail = split.map { String(markdown[markdown.index(after: $0)...]) } ?? markdown
+        let fresh = Text(AttributedString.inlineMarkdown(tail, size: size)).foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(AttributedString.inlineMarkdown(head, size: size)))\(fresh)\(mark)")
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
     }
 }
 
@@ -178,6 +239,7 @@ struct SourcesDemo: View {
     @State private var shownTokens: Int?
     @State private var shownSources: Int?
     @State private var busy = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let tokens = transcript.tokens
@@ -193,8 +255,10 @@ struct SourcesDemo: View {
             if !busy {
                 Button("Replay", action: replay)
                     .buttonStyle(.shadcn(.outline, size: .sm))
+                    .transition(Motion.insertion(reduceMotion: reduceMotion))
             }
         }
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: busy)
         .frame(width: 400)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
@@ -212,10 +276,10 @@ struct SourcesDemo: View {
                 try? await Task.sleep(for: .milliseconds(45))
             }
             for i in 1...sources {
-                withAnimation(.easeOut(duration: 0.15)) { shownSources = i }
+                withMotion(Motion.gentle) { shownSources = i }
                 try? await Task.sleep(for: .milliseconds(150))
             }
-            busy = false
+            withMotion(Motion.gentle) { busy = false }
         }
     }
 }

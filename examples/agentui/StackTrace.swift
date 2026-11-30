@@ -121,11 +121,13 @@ struct StackTrace: View {
                     .foregroundStyle(theme.destructive)
                     .fixedSize(horizontal: false, vertical: true)
                 Trace {
-                    ForEach(error.frames.filter { !$0.isInternal }) { frame in
-                        StackTraceFrameLink(frame: frame)
+                    let own = error.frames.filter { !$0.isInternal }
+                    ForEach(Array(own.enumerated()), id: \.element.id) { i, frame in
+                        StackTraceFrameLink(frame: frame).staggeredAppear(index: i)
                     }
                     StackTraceFrameworkFrames(frames: error.frames.filter(\.isInternal),
                                               defaultOpen: frameworkOpen)
+                        .staggeredAppear(index: own.count)
                 }
             }
         }
@@ -133,6 +135,8 @@ struct StackTrace: View {
 }
 
 /// StackTraceFrameLink is a frame in your own code, as a link to its line.
+/// Under the pointer its text brightens and a muted fill fades in behind
+/// it; pressing scales it down slightly.
 struct StackTraceFrameLink: View {
     let frame: StackTraceFrame
 
@@ -141,10 +145,16 @@ struct StackTraceFrameLink: View {
             TraceLine {
                 TraceIcon("doc.text")
                 TraceTitle(stackTracePlain("\(frame.name) in \(frame.path):\(frame.line)"))
+                TraceIcon("arrow.up.right", trailing: true)
             }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .hoverHighlight(radius: Theme.radiusSM)
+            .padding(.horizontal, -4)
+            .padding(.vertical, -2)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.pressable)
         .traceHoverable()
         .help("Open \(frame.path) at line \(frame.line)")
     }
@@ -181,12 +191,13 @@ struct StackTraceFramePanel: View {
                         .foregroundStyle(theme.destructive)
                         .padding(.bottom, 4)
                 }
-                ForEach(frames) { frame in
+                ForEach(Array(frames.enumerated()), id: \.element.id) { i, frame in
                     VStack(alignment: .leading, spacing: 0) {
                         Text(verbatim: frame.function + "(...)")
                         Text(verbatim: "    \(frame.file):\(frame.line)")
                     }
                     .foregroundStyle(highlightOwn && !frame.isInternal ? theme.foreground : theme.mutedForeground)
+                    .staggeredAppear(index: i)
                 }
             }
             .font(.code(.xs))
@@ -240,7 +251,11 @@ struct StackTraceDemo: View {
     }
 }
 
-private struct StackTraceTranscript: View {
+/// StackTraceTranscript is the demo at a point in time. The TimelineView
+/// above it carries no animation, so the discrete steps animate here:
+/// each command appears, its running line crossfades into its result,
+/// and the reply streams in with a caret.
+struct StackTraceTranscript: View {
     static let thinking = 0.4
     static let resetTime = 0.9
     static let seedTime = 1.2
@@ -248,6 +263,7 @@ private struct StackTraceTranscript: View {
 
     let elapsed: Double
     let replay: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var seedStart: Double { Self.thinking + Self.resetTime }
     private var toolsEnd: Double { seedStart + Self.seedTime }
@@ -255,57 +271,113 @@ private struct StackTraceTranscript: View {
 
     var body: some View {
         let busy = elapsed < end
+        let thinking = elapsed < Self.thinking
         VStack(alignment: .leading, spacing: 16) {
             MessageRow(align: .end) {
                 MessageBubble(stackTraceQuestion, variant: .muted)
             }
-            if elapsed >= Self.thinking {
-                assistant
+            if !thinking {
+                assistant(busy: busy).appearTransition()
             }
             Spacer(minLength: 0)
             if !busy {
                 Button("Replay", action: replay)
                     .buttonStyle(.shadcn(.outline, size: .sm))
+                    .transition(.opacity)
             }
         }
         .frame(width: 420, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: thinking)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: busy)
     }
 
-    private var assistant: some View {
+    private func assistant(busy: Bool) -> some View {
         let n = Int((elapsed - toolsEnd) / Self.replyStep)
         let text = String(stackTraceReply.prefix(max(n, 0)))
+        let seeding = elapsed >= seedStart
         return VStack(alignment: .leading, spacing: 16) {
             Trace {
-                command("go run ./cmd/cachectl reset", done: elapsed >= seedStart) {
+                command("go run ./cmd/cachectl reset", done: seeding) {
                     TraceCollapsible {
                         TraceLine("Ran go run ./cmd/cachectl reset", systemImage: "terminal")
                     } content: {
                         CodeBlock(stackTraceResetOutput, size: .sm, wrap: true)
                     }
                 }
-                if elapsed >= seedStart {
+                if seeding {
                     command("go run ./cmd/cachectl seed", done: elapsed >= toolsEnd) {
                         StackTrace(error: stackTraceSeed)
                     }
+                    .appearTransition()
                 }
             }
+            .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: seeding)
             if !text.isEmpty {
-                Text(text).fixedSize(horizontal: false, vertical: true)
+                StreamingReply(text: text, streaming: busy).appearTransition()
             }
         }
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: text.isEmpty)
     }
 
-    @ViewBuilder
+    // command shows the running line until done, then crossfades it
+    // into result in the same slot.
     private func command<Done: View>(_ cmd: String, done: Bool, @ViewBuilder result: () -> Done) -> some View {
-        if done {
-            result()
-        } else {
-            TraceLine(status: .running) {
-                TraceIcon("terminal")
-                TraceTitle("Running \(cmd)")
+        ZStack(alignment: .topLeading) {
+            if done {
+                result().appearTransition(from: .top, distance: 4)
+            } else {
+                StackTraceRunningLine(command: cmd).transition(.opacity)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: done)
+    }
+}
+
+/// StackTraceRunningLine is a command in flight: a shimmering title and
+/// a terminal glyph that pulses until the command returns.
+struct StackTraceRunningLine: View {
+    let command: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TraceLine(status: .running) {
+            TraceIcon {
+                Image(systemName: "terminal")
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            }
+            TraceTitle("Running \(command)")
+        }
+    }
+}
+
+/// StreamingReply is the agent's reply as it streams: plain text with a
+/// caret that breathes after the last character until streaming stops.
+/// With Reduce Motion the caret holds still.
+private struct StreamingReply: View {
+    var text: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !streaming)) { tl in
+            label(caret: caretOpacity(tl.date))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func label(caret: Double) -> Text {
+        guard streaming else { return Text(verbatim: text) }
+        let mark = Text(verbatim: " ▍").foregroundStyle(theme.foreground.opacity(caret))
+        return Text("\(Text(verbatim: text))\(mark)")
+    }
+
+    private func caretOpacity(_ date: Date) -> Double {
+        if reduceMotion { return 0.7 }
+        let t = date.timeIntervalSinceReferenceDate
+        return 0.35 + 0.45 * (1 + cos(t * 2 * .pi)) / 2
     }
 }
 

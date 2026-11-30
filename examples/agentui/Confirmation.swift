@@ -103,7 +103,7 @@ struct ConfirmationResult: View {
 
     var body: some View {
         TraceLine(status: phase == .running ? .running : nil) {
-            TraceIcon(request.systemImage)
+            TraceIcon { ConfirmationResultIcon(systemImage: request.systemImage, phase: phase) }
             TraceTitle("\(verb) `\(request.target)`")
         }
     }
@@ -117,33 +117,70 @@ struct ConfirmationResult: View {
     }
 }
 
+/// ConfirmationResultIcon is the result line's glyph: a spinner while
+/// the approved call runs, swapping to the request's icon, which bounces
+/// once when the call finishes.
+struct ConfirmationResultIcon: View {
+    var systemImage: String
+    var phase: ConfirmationPhase
+    @State private var bounces = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if phase == .running {
+                Spinner(size: 13).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: phase == .denied ? "nosign" : systemImage)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .symbolEffect(.bounce, value: bounces)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Motion.snappy, value: phase)
+        .onChange(of: phase) { _, p in
+            if p == .approved && !reduceMotion { bounces += 1 }
+        }
+    }
+}
+
 /// ConfirmationBlock shows a request as a question until answered, then
-/// as its trace line.
+/// as its trace line. The question fades and settles into the line in
+/// place rather than stacking above it.
 struct ConfirmationBlock: View {
     var request: ConfirmationRequest
     @Binding var phase: ConfirmationPhase
     var showDescription = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        if phase == .requested {
-            ConfirmationItem(systemImage: request.systemImage,
-                             title: "\(request.verb) `\(request.target)`?",
-                             description: showDescription ? request.description : nil) {
-                ConfirmationActions(onAnswer: answer)
+        ZStack(alignment: .topLeading) {
+            if phase == .requested {
+                ConfirmationItem(systemImage: request.systemImage,
+                                 title: "\(request.verb) `\(request.target)`?",
+                                 description: showDescription ? request.description : nil) {
+                    ConfirmationActions(onAnswer: answer)
+                }
+                .transition(question)
+            } else {
+                Trace { ConfirmationResult(request: request, phase: phase) }
+                    .appearTransition(from: .top, distance: 4)
             }
-            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
-        } else {
-            Trace { ConfirmationResult(request: request, phase: phase) }
-                .transition(.opacity)
         }
     }
 
+    // question scales down a touch toward its top edge as it goes, so
+    // the answered card reads as folding into the line.
+    private var question: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
+    }
+
     private func answer(_ approved: Bool) {
-        withAnimation(.easeOut(duration: 0.2)) { phase = approved ? .running : .denied }
+        withMotion(Motion.smooth) { phase = approved ? .running : .denied }
         guard approved else { return }
         Task {
             try? await Task.sleep(for: .milliseconds(1200))
-            withAnimation(.easeOut(duration: 0.2)) { phase = .approved }
+            withMotion(Motion.smooth) { phase = .approved }
         }
     }
 }
@@ -154,6 +191,7 @@ struct ConfirmationBlock: View {
 /// with a send button.
 struct ConfirmationComposer: View {
     @State private var text = ""
+    @FocusState private var focused: Bool
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -163,7 +201,8 @@ struct ConfirmationComposer: View {
                 .font(.ui(.sm))
                 .lineLimit(1...4)
                 .padding(.vertical, 6)
-            Button { text = "" } label: {
+                .focused($focused)
+            Button { withMotion(Motion.snappy) { text = "" } } label: {
                 Image(systemName: "arrow.up").font(.system(size: 12, weight: .semibold))
             }
             .buttonStyle(.shadcn(.default, size: .iconSm))
@@ -174,7 +213,9 @@ struct ConfirmationComposer: View {
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: Theme.radiusXL)
             .fill(theme.isDark ? Color.white.opacity(0.045) : theme.background))
-        .hairline(radius: Theme.radiusXL, color: theme.input)
+        .hairline(radius: Theme.radiusXL, color: focused ? theme.ring : theme.input)
+        .animation(Motion.hover, value: focused)
+        .focusRing(focused, radius: Theme.radiusXL)
     }
 }
 
@@ -220,7 +261,7 @@ struct ConfirmationDemo: View {
             ConfirmationBlock(request: cleanBin, phase: $phase, showDescription: showDescription)
             if phase == .approved || phase == .denied {
                 ConfirmationReply(text: phase == .approved ? cleanBin.reply.approved : cleanBin.reply.denied)
-                    .transition(.opacity)
+                    .appearTransition()
             }
             Spacer(minLength: 0)
             ConfirmationComposer()
@@ -257,16 +298,41 @@ struct ConfirmationQueue: View {
         _phases = State(initialValue: phases)
     }
 
+    private var pending: Int { phases.filter { $0 == .requested }.count }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             ConfirmationUserMessage(text: "Fix the nil `Put` panic, test it, and push the branch.")
                 .padding(.bottom, 6)
             ForEach(queueRequests.indices, id: \.self) { i in
                 ConfirmationBlock(request: queueRequests[i], phase: $phases[i], showDescription: true)
+                    .staggeredAppear(index: i)
             }
+            ConfirmationPendingCount(count: pending)
         }
         .frame(maxWidth: 480, alignment: .topLeading)
         .frame(maxWidth: .infinity)
+    }
+}
+
+/// ConfirmationPendingCount is the muted tally under a queue; the number
+/// rolls as approvals are answered and the line fades out at zero.
+struct ConfirmationPendingCount: View {
+    var count: Int
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        ZStack(alignment: .leading) {
+            if count > 0 {
+                Text("\(count) awaiting approval")
+                    .numericRoll(count)
+                    .appearTransition(from: .top, distance: 4)
+            }
+        }
+        .font(.ui(.xs))
+        .foregroundStyle(theme.mutedForeground)
+        .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: count == 0)
     }
 }
 

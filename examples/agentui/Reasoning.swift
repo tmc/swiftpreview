@@ -17,15 +17,19 @@ struct ReasoningLine: View {
     @State private var open: Bool?
 
     var body: some View {
-        if text.isEmpty {
-            line
-        } else {
-            TraceCollapsible(isOpen: openBinding) {
+        Group {
+            if text.isEmpty {
                 line
-            } content: {
-                ReasoningText(text: text)
+            } else {
+                TraceCollapsible(isOpen: openBinding) {
+                    line
+                } content: {
+                    ReasoningText(text: text, streaming: running)
+                }
             }
         }
+        .animation(Motion.gentle, value: text.isEmpty)
+        .animation(Motion.tween, value: running)
     }
 
     private var openBinding: Binding<Bool> {
@@ -34,32 +38,57 @@ struct ReasoningLine: View {
 
     private var line: some View {
         TraceLine(status: running ? .running : nil) {
-            TraceIcon {
-                if running {
-                    Spinner(size: 14)
-                } else {
-                    Image(systemName: "checkmark.circle")
-                }
-            }
+            TraceIcon { ReasoningIcon(running: running) }
             TraceTitle(running ? "Thinking" : title)
+                .contentTransition(.opacity)
             if let duration, !running {
                 TraceDescription(duration)
+                    .transition(.opacity)
             }
         }
     }
 }
 
-/// ReasoningText lays out reasoning paragraphs, like whitespace-pre-wrap.
-struct ReasoningText: View {
-    var text: String
+/// ReasoningIcon swaps the spinner for a check, scaling and fading, and
+/// bounces the check once when thinking ends.
+struct ReasoningIcon: View {
+    var running: Bool
+    @State private var finished = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, p in
-                Text(AttributedString.inlineMarkdown(p))
-                    .fixedSize(horizontal: false, vertical: true)
+        ZStack {
+            if running {
+                Spinner(size: 14).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: "checkmark.circle")
+                    .symbolEffect(.bounce, options: .speed(1.2), value: finished)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
             }
         }
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: running)
+        .onChange(of: running) { _, r in
+            if !r && !reduceMotion { finished += 1 }
+        }
+    }
+}
+
+/// ReasoningText lays out reasoning paragraphs, like whitespace-pre-wrap.
+/// While streaming, new paragraphs fade in and the last ends in a caret.
+struct ReasoningText: View {
+    var text: String
+    var streaming = false
+
+    var body: some View {
+        let ps = paragraphs
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(Array(ps.enumerated()), id: \.offset) { i, p in
+                ReasoningStreamingText(markdown: p, streaming: streaming && i == ps.count - 1)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .appearTransition()
+            }
+        }
+        .animation(Motion.gentle, value: ps.count)
         .textSelection(.enabled)
     }
 
@@ -73,12 +102,14 @@ struct ReasoningText: View {
 struct ReasoningChat<Steps: View>: View {
     var prompt: String
     var answer: String
+    var streaming: Bool
     var trace: Steps
     @Environment(\.theme) private var theme
 
-    init(prompt: String, answer: String, @ViewBuilder trace: () -> Steps) {
+    init(prompt: String, answer: String, streaming: Bool = false, @ViewBuilder trace: () -> Steps) {
         self.prompt = prompt
         self.answer = answer
+        self.streaming = streaming
         self.trace = trace()
     }
 
@@ -89,13 +120,55 @@ struct ReasoningChat<Steps: View>: View {
             }
             trace
             if !answer.isEmpty {
-                Text(AttributedString.inlineMarkdown(answer))
+                ReasoningStreamingText(markdown: answer, streaming: streaming)
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
+                    .appearTransition()
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .animation(Motion.gentle, value: answer.isEmpty)
+    }
+}
+
+/// ReasoningStreamingText is inline markdown that, while streaming, draws its
+/// last word faded and ends in a softly pulsing caret, so new words seem
+/// to fade in. Under Reduce Motion the caret holds still.
+struct ReasoningStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    var size: TextSize = .sm
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(AttributedString.inlineMarkdown(markdown, size: size)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let split = markdown.lastIndex(where: { $0 == " " || $0 == "\n" })
+        let head = split.map { String(markdown[...$0]) } ?? ""
+        let tail = split.map { String(markdown[markdown.index(after: $0)...]) } ?? markdown
+        let fresh = Text(AttributedString.inlineMarkdown(tail, size: size))
+            .foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(AttributedString.inlineMarkdown(head, size: size)))\(fresh)\(mark)")
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
     }
 }
 
@@ -130,7 +203,7 @@ The risk is retention: a 4 MB export response would stay in the pool. Dropping b
 /// ReasoningStream plays a reasoning part from the moment it appears:
 /// a beat of "Thinking" with no text, streamed text, then "Thought",
 /// then the answer streaming in. Replay restarts it.
-private struct ReasoningStream: View {
+struct ReasoningStream: View {
     var prompt: String
     var reasoning: String
     var answer: String
@@ -140,6 +213,7 @@ private struct ReasoningStream: View {
     @State private var start = Date()
     @State private var run = 0
     @State private var played = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -151,11 +225,18 @@ private struct ReasoningStream: View {
             HStack {
                 Spacer()
                 Button {
-                    start = Date()
-                    run += 1
-                    played = true
+                    withMotion(Motion.smooth) {
+                        start = Date()
+                        run += 1
+                        played = true
+                    }
                 } label: {
-                    Label("Replay", systemImage: "arrow.counterclockwise")
+                    Label {
+                        Text("Replay")
+                    } icon: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .symbolEffect(.rotate.counterClockwise, options: .speed(2), value: reduceMotion ? 0 : run)
+                    }
                 }
                 .buttonStyle(.shadcn(.ghost, size: .sm))
             }
@@ -175,15 +256,17 @@ private struct ReasoningStream: View {
         let thinking = t < 0.5 + think
         let r = clamp((t - 0.5) / think)
         let a = clamp((t - 0.8 - 0.5 - think) / 1.6)
-        return ReasoningChat(prompt: prompt, answer: prefix(answer, a)) {
+        return ReasoningChat(prompt: prompt, answer: prefix(answer, a), streaming: a > 0 && a < 1) {
             Trace {
                 ReasoningLine(text: prefix(reasoning, r), running: thinking,
                               title: "Thought for \(seconds)s",
                               defaultOpen: settled ? true : nil)
                     .id(run * 1000 + cycle)
+                    .transition(.opacity)
             }
-            .animation(.easeOut(duration: 0.2), value: thinking)
+            .animation(Motion.smooth, value: thinking)
         }
+        .animation(Motion.smooth, value: run * 1000 + cycle)
     }
 
     // settled is the demo's resting state before the first replay:

@@ -30,7 +30,8 @@ enum InlineCitationPart {
 }
 
 /// InlineCitationChip is the trigger and its card: title, description
-/// and a link to the page.
+/// and a link to the page. The card rises in on hover and its lines
+/// follow it in, one after another.
 struct InlineCitationChip: View {
     var source: InlineCitationSource
     var pinned = false
@@ -42,6 +43,7 @@ struct InlineCitationChip: View {
             .hoverCard(isPresented: pinned) {
                 InlineCitationCardBody(source: source)
             }
+            .animation(Motion.hover, value: pinned)
             .accessibilityHint("Opens in a new tab")
     }
 }
@@ -50,6 +52,7 @@ struct InlineCitationChip: View {
 struct InlineCitationCardBody: View {
     var source: InlineCitationSource
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
     var body: some View {
@@ -57,17 +60,28 @@ struct InlineCitationCardBody: View {
             Text(source.title)
                 .font(.ui(.sm, .medium))
                 .foregroundStyle(theme.foreground)
+                .staggeredAppear(index: 0)
             Text(source.description)
                 .foregroundStyle(theme.mutedForeground)
                 .fixedSize(horizontal: false, vertical: true)
+                .staggeredAppear(index: 1)
             Link(destination: source.url) {
-                Text(source.host)
-                    .font(.ui(.xs))
-                    .underline(hovering)
-                    .foregroundStyle(theme.mutedForeground)
+                HStack(spacing: 3) {
+                    Text(source.host)
+                        .font(.ui(.xs))
+                        .underline(hovering)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .opacity(hovering ? 1 : 0)
+                        .offset(x: hovering || reduceMotion ? 0 : -3, y: hovering || reduceMotion ? 0 : 3)
+                }
+                .foregroundStyle(hovering ? theme.foreground : theme.mutedForeground)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable)
             .onHover { hovering = $0 }
+            .animation(Motion.hover, value: hovering)
+            .staggeredAppear(index: 2)
         }
     }
 }
@@ -94,9 +108,14 @@ struct InlineCitationText: View {
         case .word(let s):
             Text(AttributedString.inlineMarkdown(s, size: .sm))
                 .fixedSize()
+        case .cite(let source, let i) where i == pinned:
+            // The pinned chip skips the entrance so its card never shows
+            // the text through it while fading in.
+            InlineCitationChip(source: source, pinned: true)
+                .zIndex(1)
         case .cite(let source, let i):
-            InlineCitationChip(source: source, pinned: i == pinned)
-                .zIndex(i == pinned ? 1 : 0)
+            InlineCitationChip(source: source)
+                .staggeredAppear(index: i + 1)
         case .paragraph:
             Color.clear.frame(width: 0, height: 0)
                 .layoutValue(key: InlineCitationBreak.self, value: true)

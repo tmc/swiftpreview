@@ -36,17 +36,27 @@ struct ToolPart: Identifiable, Equatable {
 
 /// ToolLine maps a tool part to a trace line: a plain line while it
 /// runs, a collapsible once output arrives, a plain line when denied.
-/// An approval request is not a line; see ToolApproval.
+/// An approval request is not a line; see ToolApproval. When the state
+/// changes the old line crossfades into the new one in place.
 struct ToolLine: View {
     var part: ToolPart
     var streaming: Bool
     var defaultOpen = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        ZStack(alignment: .topLeading) {
+            line.transition(.opacity)
+        }
+        .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: part.state)
+    }
+
+    @ViewBuilder
+    private var line: some View {
         switch part.state {
         case .outputDenied, .approvalResponded(approved: false):
             TraceLine(status: nil) {
-                TraceIcon("terminal")
+                TraceIcon { ToolTerminalIcon(systemImage: "nosign") }
                 TraceTitle("Denied `\(part.command)`")
             }
         case .outputAvailable, .outputError:
@@ -67,9 +77,23 @@ struct ToolPendingLine: View {
 
     var body: some View {
         TraceLine(status: streaming ? .running : .error) {
-            TraceIcon("terminal")
+            TraceIcon { ToolTerminalIcon(running: streaming) }
             TraceTitle("\(streaming ? "Running" : "Failed to run") `\(command)`")
         }
+    }
+}
+
+/// ToolTerminalIcon is the line's glyph. It pulses while the command
+/// runs and swaps symbols with a replace effect.
+struct ToolTerminalIcon: View {
+    var systemImage = "terminal"
+    var running = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: systemImage)
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.pulse, options: .repeating, isActive: running && !reduceMotion)
     }
 }
 
@@ -132,17 +156,39 @@ struct ToolUserMessage: View {
 }
 
 /// ToolAssistantText is the assistant's plain reply under the trace.
+/// While streaming, each new word fades in and a caret blinks after it.
 struct ToolAssistantText: View {
     var text: String
+    var streaming = false
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Text(AttributedString.inlineMarkdown(text))
-            .font(.ui(.sm))
-            .lineSpacing(3)
-            .foregroundStyle(theme.foreground)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .fixedSize(horizontal: false, vertical: true)
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !streaming)) { tl in
+            label(caret: caretOpacity(tl.date))
+        }
+        .font(.ui(.sm))
+        .lineSpacing(3)
+        .foregroundStyle(theme.foreground)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .contentTransition(.opacity)
+        .animation(Motion.hover, value: text)
+    }
+
+    private func label(caret: Double) -> Text {
+        let body = Text(AttributedString.inlineMarkdown(text))
+        guard streaming else { return body }
+        let mark = Text(verbatim: " ▍").foregroundStyle(theme.foreground.opacity(caret))
+        return Text("\(body)\(mark)")
+    }
+
+    // caretOpacity blinks once a second, easing rather than ticking;
+    // with Reduce Motion the caret holds still.
+    private func caretOpacity(_ date: Date) -> Double {
+        if reduceMotion { return 0.7 }
+        let t = date.timeIntervalSinceReferenceDate
+        return 0.35 + 0.45 * (1 + cos(t * 2 * .pi)) / 2
     }
 }
 
@@ -211,11 +257,15 @@ struct ToolDemo: View {
                 Trace {
                     ForEach(toolDemoParts(step: step)) { p in
                         ToolLine(part: p, streaming: streaming, defaultOpen: p.state == .outputError)
+                            .appearTransition()
                     }
                 }
+                .appearTransition()
             }
             if step >= Self.lastCallStep, words > 0 {
-                ToolAssistantText(text: Self.words.prefix(words).joined(separator: " "))
+                ToolAssistantText(text: Self.words.prefix(words).joined(separator: " "),
+                                  streaming: words < Self.words.count)
+                    .appearTransition()
             }
         }
         .frame(maxWidth: 480, alignment: .topLeading)
@@ -229,14 +279,18 @@ struct ToolDemo: View {
 
     private func replay() async {
         guard run > 0 else { return }
-        step = 0
-        words = 0
+        withMotion(Motion.smooth) {
+            step = 0
+            words = 0
+        }
         for s in 1...Self.lastCallStep {
             try? await Task.sleep(for: .milliseconds(s == 1 ? 300 : 500))
-            withAnimation(.easeOut(duration: 0.2)) { step = s }
+            if Task.isCancelled { return }
+            withMotion(Motion.smooth) { step = s }
         }
         for w in 1...Self.words.count {
             try? await Task.sleep(for: .milliseconds(60))
+            if Task.isCancelled { return }
             words = w
         }
     }
@@ -259,8 +313,9 @@ struct ToolStates: View {
 
     var body: some View {
         Trace {
-            ForEach(toolStateParts) { p in
+            ForEach(Array(toolStateParts.enumerated()), id: \.element.id) { i, p in
                 ToolLine(part: p, streaming: true, defaultOpen: openFirst && p.id != "test")
+                    .staggeredAppear(index: i)
             }
         }
         .frame(maxWidth: 480, alignment: .topLeading)
@@ -286,9 +341,12 @@ struct ToolStateTable: View {
         VStack(spacing: 0) {
             ForEach(Self.rows.indices, id: \.self) { i in
                 row(Self.rows[i])
+                    .hoverHighlight(radius: 0)
+                    .staggeredAppear(index: i)
                 if i < Self.rows.count - 1 { Separator() }
             }
         }
+        .clipShape(RoundedRectangle(cornerRadius: Theme.radiusXL))
         .hairline(radius: Theme.radiusXL)
     }
 
@@ -303,6 +361,7 @@ struct ToolStateTable: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
+        .contentShape(Rectangle())
     }
 }
 
@@ -322,28 +381,31 @@ struct ToolApprovalDemo: View {
                 ToolOutputLine(part: ToolPart(id: "grep", command: "grep -rn \"pkg/errors\" --include=*.go .",
                                               state: .outputAvailable, output: "(no matches)"))
             }
-            if part.state == .approvalRequested {
-                ToolApproval(command: part.command, onAnswer: respond)
-                    .transition(.opacity)
-            } else {
-                Trace { ToolLine(part: part, streaming: part.state != .outputAvailable) }
+            ZStack(alignment: .topLeading) {
+                if part.state == .approvalRequested {
+                    ToolApproval(command: part.command, onAnswer: respond)
+                        .appearTransition()
+                } else {
+                    Trace { ToolLine(part: part, streaming: part.state != .outputAvailable) }
+                        .appearTransition()
+                }
             }
-            if let answer { ToolAssistantText(text: answer) }
+            if let answer { ToolAssistantText(text: answer).appearTransition() }
         }
         .frame(maxWidth: 480, alignment: .topLeading)
         .frame(maxWidth: .infinity, alignment: .top)
         .overlay(alignment: .topTrailing) {
             if part.state != .approvalRequested {
-                ToolReplayButton(action: reset)
+                ToolReplayButton(action: reset).transition(.opacity)
             }
         }
     }
 
     private func respond(_ approved: Bool) {
-        withAnimation(.easeOut(duration: 0.2)) { part.state = .approvalResponded(approved: approved) }
+        withMotion(Motion.smooth) { part.state = .approvalResponded(approved: approved) }
         Task {
             try? await Task.sleep(for: .milliseconds(approved ? 1400 : 300))
-            withAnimation(.easeOut(duration: 0.2)) {
+            withMotion(Motion.smooth) {
                 part.state = approved ? .outputAvailable : .outputDenied
                 answer = approved
                     ? "Removed `github.com/pkg/errors` from `go.mod`. Nothing imported it."
@@ -353,7 +415,7 @@ struct ToolApprovalDemo: View {
     }
 
     private func reset() {
-        withAnimation { part.state = .approvalRequested; answer = nil }
+        withMotion(Motion.smooth) { part.state = .approvalRequested; answer = nil }
     }
 }
 
@@ -379,12 +441,13 @@ ok   example.com/pool/internal/pool 0.412s
 struct ToolSheetDemo: View {
     @State var open = true
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ToolUserMessage(text: "Run the pool tests verbosely.")
             Trace {
-                Button { withAnimation(.easeOut(duration: 0.25)) { open = true } } label: {
+                Button { setOpen(true) } label: {
                     TraceLine(status: nil) {
                         TraceIcon("terminal")
                         TraceTitle("Ran `go test -v ./internal/pool/...`")
@@ -392,25 +455,37 @@ struct ToolSheetDemo: View {
                         TraceIcon("arrow.up.right", trailing: true)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.pressable)
                 .traceHoverable()
             }
             ToolAssistantText(text: "All 5 tests in `internal/pool` pass, including `TestPoolConcurrent` under load.")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .overlay { if open { sheet } }
+        .overlay { sheet }
     }
 
+    // The scrim fades and the panel slides in from the trailing edge
+    // (fades, with Reduce Motion); each is inserted on its own so both
+    // transitions run.
     private var sheet: some View {
         ZStack(alignment: .trailing) {
-            Color.black.opacity(theme.isDark ? 0.5 : 0.2)
-                .padding(-20)
-                .onTapGesture { withAnimation(.easeOut(duration: 0.2)) { open = false } }
-            ToolSheetPanel(close: { withAnimation(.easeOut(duration: 0.2)) { open = false } })
-                .padding(.trailing, -20)
-                .padding(.vertical, -20)
-                .transition(.move(edge: .trailing))
+            if open {
+                Color.black.opacity(theme.isDark ? 0.5 : 0.2)
+                    .padding(-20)
+                    .onTapGesture { setOpen(false) }
+                    .transition(.opacity)
+            }
+            if open {
+                ToolSheetPanel(close: { setOpen(false) })
+                    .padding(.trailing, -20)
+                    .padding(.vertical, -20)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+            }
         }
+    }
+
+    private func setOpen(_ v: Bool) {
+        withMotion(Motion.smooth) { open = v }
     }
 }
 

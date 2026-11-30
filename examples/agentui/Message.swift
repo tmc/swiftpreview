@@ -69,36 +69,47 @@ func messageInlineText(_ markdown: String, theme: Theme) -> AttributedString {
 }
 
 /// MessageMarkdown renders a reply: paragraphs, bullets and code blocks
-/// with a language header and copy button.
+/// with a language header and copy button. While streaming, new blocks
+/// and bullets lift in and the last line ends in a soft caret.
 struct MessageMarkdown: View {
     var blocks: [MessageMarkdownBlock]
+    var streaming: Bool
     @Environment(\.theme) private var theme
 
-    init(_ markdown: String) { blocks = MessageMarkdownBlock.parse(markdown) }
+    init(_ markdown: String, streaming: Bool = false) {
+        blocks = MessageMarkdownBlock.parse(markdown)
+        self.streaming = streaming
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(blocks.indices, id: \.self) { i in block(blocks[i]) }
+            ForEach(blocks.indices, id: \.self) { i in
+                block(blocks[i], last: streaming && i == blocks.count - 1)
+                    .appearTransition()
+            }
         }
         .lineSpacing(3)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Motion.gentle, value: blocks.count)
     }
 
-    @ViewBuilder private func block(_ b: MessageMarkdownBlock) -> some View {
+    @ViewBuilder private func block(_ b: MessageMarkdownBlock, last: Bool) -> some View {
         switch b {
         case .paragraph(let s):
-            Text(messageInlineText(s, theme: theme))
+            MessageStreamingText(markdown: s, streaming: last)
                 .fixedSize(horizontal: false, vertical: true)
         case .bullets(let items):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
+                ForEach(items.indices, id: \.self) { j in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•").foregroundStyle(theme.mutedForeground)
-                        Text(messageInlineText(item, theme: theme))
+                        MessageStreamingText(markdown: items[j], streaming: last && j == items.count - 1)
                             .fixedSize(horizontal: false, vertical: true)
                     }
+                    .appearTransition()
                 }
             }
+            .animation(Motion.gentle, value: items.count)
             .padding(.leading, 4)
         case .code(let code, let lang):
             CodeBlock(code, language: CodeLanguage(name: lang),
@@ -107,30 +118,126 @@ struct MessageMarkdown: View {
     }
 }
 
+/// MessageStreamingText is a paragraph of reply markdown, with `code`
+/// spans tinted. While streaming, its last word is drawn faded and it
+/// ends in a softly pulsing caret, so new words seem to fade in. Under
+/// Reduce Motion the caret holds still.
+struct MessageStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(messageInlineText(markdown, theme: theme)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let md = balanced(markdown)
+        let split = md.lastIndex(of: " ")
+        let head = split.map { String(md[...$0]) } ?? ""
+        let tail = split.map { String(md[md.index(after: $0)...]) } ?? md
+        let fresh = Text(messageInlineText(tail, theme: theme)).foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(messageInlineText(head, theme: theme)))\(fresh)\(mark)")
+    }
+
+    // balanced drops the backtick of a half-streamed `code span so it
+    // does not flash as a literal character.
+    private func balanced(_ s: String) -> String {
+        guard s.filter({ $0 == "`" }).count % 2 == 1, let i = s.lastIndex(of: "`") else { return s }
+        var t = s
+        t.remove(at: i)
+        return t
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
+    }
+}
+
 // MARK: - Actions
 
 /// MessageAction is a ghost icon-sm button with a tooltip. Pressed toggles
-/// fill the symbol.
+/// fill the symbol; with confirms (Good response) it pops once as it
+/// fills. spins turns the symbol once per tap (for Retry).
 struct MessageAction: View {
     var label: String
     var systemImage: String
     var pressed = false
+    var confirms = false
+    var spins = false
     var action: () -> Void = {}
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
+    @State private var pops = 0
+    @State private var taps = 0
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            if spins && !reduceMotion { taps += 1 }
+            action()
+        } label: {
             Image(systemName: pressed ? systemImage + ".fill" : systemImage)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(pressed || hovering ? theme.foreground : theme.mutedForeground)
-                .contentTransition(.symbolEffect(.replace))
+                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                .symbolEffect(.bounce.up, options: .speed(1.3), value: pops)
+                .symbolEffect(.rotate.counterClockwise, options: .speed(2), value: taps)
         }
         .buttonStyle(.shadcn(.ghost, size: .iconSm))
         .onHover { hovering = $0 }
+        .animation(Motion.hover, value: hovering)
+        .animation(Motion.snappy, value: pressed)
+        .onChange(of: pressed) { _, p in
+            if p && confirms && !reduceMotion { pops += 1 }
+        }
         .help(label)
         .accessibilityLabel(label)
         .accessibilityAddTraits(pressed ? .isSelected : [])
+    }
+}
+
+/// MessageCopyAction is Copy: the muted icon morphs into a green check,
+/// with one bounce, while copied is true. (CopyGlyph draws in the primary
+/// foreground; the reply actions are muted.)
+struct MessageCopyAction: View {
+    var copied: Bool
+    var action: () -> Void = {}
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovering = false
+    @State private var bounces = 0
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(copied ? theme.success : hovering ? theme.foreground : theme.mutedForeground)
+                .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                .symbolEffect(.bounce, value: bounces)
+        }
+        .buttonStyle(.shadcn(.ghost, size: .iconSm))
+        .onHover { hovering = $0 }
+        .animation(Motion.hover, value: hovering)
+        .animation(Motion.snappy, value: copied)
+        .onChange(of: copied) { _, c in
+            if c && !reduceMotion { bounces += 1 }
+        }
+        .help(copied ? "Copied" : "Copy")
+        .accessibilityLabel(copied ? "Copied" : "Copy")
     }
 }
 
@@ -146,28 +253,31 @@ struct MessageReplyFooter: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            MessageAction(label: copied ? "Copied" : "Copy",
-                          systemImage: copied ? "checkmark" : "doc.on.doc", action: copy)
+            MessageCopyAction(copied: copied, action: copy)
+                .staggeredAppear(index: 0)
             MessageAction(label: "Good response", systemImage: "hand.thumbsup",
-                          pressed: feedback == .like) { toggle(.like) }
+                          pressed: feedback == .like, confirms: true) { toggle(.like) }
+                .staggeredAppear(index: 1)
             MessageAction(label: "Bad response", systemImage: "hand.thumbsdown",
                           pressed: feedback == .dislike) { toggle(.dislike) }
-            MessageAction(label: "Retry", systemImage: "arrow.clockwise", action: onRetry)
+                .staggeredAppear(index: 2)
+            MessageAction(label: "Retry", systemImage: "arrow.clockwise", spins: true, action: onRetry)
+                .staggeredAppear(index: 3)
         }
         .padding(.leading, -6)
     }
 
     private func toggle(_ f: MessageFeedback) {
-        withAnimation(.easeOut(duration: 0.12)) { feedback = feedback == f ? nil : f }
+        withMotion(Motion.snappy) { feedback = feedback == f ? nil : f }
     }
 
     private func copy() {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        withAnimation { copied = true }
+        withMotion(Motion.snappy) { copied = true }
         Task {
             try? await Task.sleep(for: .seconds(2))
-            withAnimation { copied = false }
+            withMotion(Motion.snappy) { copied = false }
         }
     }
 }
@@ -189,7 +299,7 @@ struct MessageUserTurn: View {
                 }
                 if showActions {
                     HStack(spacing: 0) {
-                        MessageAction(label: "Copy", systemImage: "doc.on.doc")
+                        MessageUserCopyAction(text: text)
                         MessageAction(label: "Edit", systemImage: "pencil")
                     }
                     .padding(.trailing, 6)
@@ -200,8 +310,27 @@ struct MessageUserTurn: View {
     }
 }
 
+/// MessageUserCopyAction copies the person's text and shows the check for 2 s.
+struct MessageUserCopyAction: View {
+    var text: String
+    @State private var copied = false
+
+    var body: some View {
+        MessageCopyAction(copied: copied) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            withMotion(Motion.snappy) { copied = true }
+            Task {
+                try? await Task.sleep(for: .seconds(2))
+                withMotion(Motion.snappy) { copied = false }
+            }
+        }
+    }
+}
+
 /// MessageReplyTurn is the agent's markdown reply. While streaming it
 /// reveals the text over time and hides the footer; Retry streams it again.
+/// The footer lifts in when the reply finishes.
 struct MessageReplyTurn: View {
     var markdown: String
     var avatar: Avatar?
@@ -226,6 +355,7 @@ struct MessageReplyTurn: View {
 
     private func content(shown n: Int) -> some View {
         let done = n >= markdown.count
+        let shown = done ? markdown : String(markdown.prefix(n))
         return HStack(alignment: .bottom, spacing: 8) {
             if let avatar { avatar.offset(y: done ? -36 : 0) }
             VStack(alignment: .leading, spacing: 8) {
@@ -234,20 +364,32 @@ struct MessageReplyTurn: View {
                         .font(.ui(.xs, .medium))
                         .foregroundStyle(theme.mutedForeground)
                 }
-                MessageMarkdown(done ? markdown : String(markdown.prefix(n)))
+                MessageMarkdown(shown, streaming: !done)
                 if done {
                     MessageReplyFooter(text: markdown, feedback: $feedback, copied: $copied, onRetry: retry)
-                        .transition(.opacity)
-                } else {
+                        .appearTransition()
+                } else if waiting(shown) {
+                    // The caret marks the live edge in text; the dots stand
+                    // in before the first word and inside a code block.
                     MessageStreamingDots()
+                        .transition(.opacity)
                 }
             }
         }
+        .animation(Motion.gentle, value: done)
+    }
+
+    private func waiting(_ shown: String) -> Bool {
+        guard let last = MessageMarkdownBlock.parse(shown).last else { return true }
+        if case .code = last { return true }
+        return false
     }
 
     private func retry() {
-        feedback = nil
-        start = Date()
+        withMotion(Motion.smooth) {
+            feedback = nil
+            start = Date()
+        }
     }
 }
 

@@ -44,15 +44,29 @@ struct SubagentRun {
 }
 
 /// SubagentStatusIcon is a check when done, a spinner while running and
-/// a cross on error.
+/// a cross on error. The spinner swaps for the result with a scale and
+/// fade, and the check bounces once when a run finishes.
 struct SubagentStatusIcon: View {
     var status: TraceStatus?
+    @State private var finishes = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        switch status {
-        case .running: TraceIcon { Spinner(size: 13) }
-        case .error: TraceIcon("xmark.circle")
-        default: TraceIcon("checkmark.circle")
+        TraceIcon {
+            ZStack {
+                if status == .running {
+                    Spinner(size: 13).transition(Motion.swap(reduceMotion: reduceMotion))
+                } else {
+                    Image(systemName: status == .error ? "xmark.circle" : "checkmark.circle")
+                        .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                        .symbolEffect(.bounce, value: finishes)
+                        .transition(Motion.swap(reduceMotion: reduceMotion))
+                }
+            }
+            .animation(Motion.snappy, value: status)
+        }
+        .onChange(of: status) { old, new in
+            if old == .running && new == nil && !reduceMotion { finishes += 1 }
         }
     }
 }
@@ -60,14 +74,16 @@ struct SubagentStatusIcon: View {
 /// SubagentCallLine is one nested tool call.
 struct SubagentCallLine: View {
     var call: SubagentCall
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TraceLine(status: call.status) {
             SubagentStatusIcon(status: call.status)
             TraceTitle(call.title)
-            if let d = call.error ?? call.duration { TraceDescription(d) }
+            if let d = call.error ?? call.duration { TraceDescription(d).transition(.opacity) }
         }
         .traceHoverable()
+        .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: call.status)
     }
 }
 
@@ -76,6 +92,7 @@ struct SubagentView: View {
     var run: SubagentRun
     var defaultOpen = false
     @State private var open: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -84,8 +101,9 @@ struct SubagentView: View {
             TraceLine(status: run.status) {
                 SubagentStatusIcon(status: run.status)
                 TraceTitle(run.title)
-                if let d = run.duration { TraceDescription(d) }
+                if let d = run.duration { TraceDescription(d).transition(.opacity) }
             }
+            .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: run.status)
         } content: {
             VStack(alignment: .leading, spacing: 12) {
                 if run.model != nil || !run.tools.isEmpty { badges }
@@ -95,12 +113,14 @@ struct SubagentView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Trace {
-                    ForEach(run.calls) { SubagentCallLine(call: $0) }
+                    ForEach(Array(run.calls.enumerated()), id: \.element.id) { i, call in
+                        SubagentCallLine(call: call).staggeredAppear(index: i)
+                    }
                 }
                 if let result = run.result {
                     Text(AttributedString.inlineMarkdown(result))
                         .fixedSize(horizontal: false, vertical: true)
-                        .transition(.opacity)
+                        .appearTransition()
                 }
             }
         }
@@ -108,8 +128,12 @@ struct SubagentView: View {
 
     private var badges: some View {
         HStack(spacing: 6) {
-            if let model = run.model { Badge(model, systemImage: "cpu", variant: .secondary) }
-            ForEach(run.tools, id: \.self) { Badge($0, systemImage: "wrench", variant: .outline) }
+            if let model = run.model {
+                Badge(model, systemImage: "cpu", variant: .secondary).staggeredAppear(index: 0)
+            }
+            ForEach(Array(run.tools.enumerated()), id: \.element) { i, tool in
+                Badge(tool, systemImage: "wrench", variant: .outline).staggeredAppear(index: i + 1)
+            }
         }
     }
 }
@@ -143,7 +167,7 @@ private func subagentScript(_ n: Int) -> SubagentRun {
 }
 
 /// SubagentChat lays out a user prompt, the subagent run and the reply.
-private struct SubagentChat<Content: View>: View {
+struct SubagentChat<Content: View>: View {
     var prompt: String
     var reply: String?
     let content: Content
@@ -164,14 +188,14 @@ private struct SubagentChat<Content: View>: View {
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
+                    .appearTransition()
             }
         }
     }
 }
 
 /// SubagentDemo replays the subagent streaming its tool calls.
-private struct SubagentDemo: View {
+struct SubagentDemo: View {
     @State private var step = researchCalls.count
     @State private var player: Task<Void, Never>?
 
@@ -195,12 +219,12 @@ private struct SubagentDemo: View {
 
     private func replay() {
         player?.cancel()
-        step = 0
+        withMotion(Motion.smooth) { step = 0 }
         player = Task {
             for i in 1...researchCalls.count {
                 try? await Task.sleep(for: .milliseconds(1100))
                 if Task.isCancelled { return }
-                withAnimation(.easeInOut(duration: 0.2)) { step = i }
+                withMotion(Motion.smooth) { step = i }
             }
         }
     }
