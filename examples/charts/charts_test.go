@@ -94,6 +94,15 @@ var chartFileSpecs = []chartFileSpec{
 		},
 		monochrome: map[string]bool{"Op-Art Sectors": true},
 	},
+	{
+		file: "SimulationCharts.swift",
+		want: []string{
+			"Harmonograph",
+			"Double Pendulum",
+			"Live Spectrogram",
+			"Sorting Race",
+		},
+	},
 }
 
 type renderedPreview struct {
