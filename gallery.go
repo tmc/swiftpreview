@@ -1677,6 +1677,7 @@ func runGallery(args []string) error {
 	dark := strings.ToLower(strings.TrimSpace(*schemeName)) != "light"
 	var runErr error
 	ui.Main(func() {
+		preventAppNap("swiftpreview gallery serves ctl requests")
 		applyAppAppearance(dark)
 		win := newGalleryWindow(dark, "")
 		win.enableAsyncRefresh()

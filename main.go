@@ -227,6 +227,7 @@ func runMCP(args []string) {
 
 	exe, _ := os.Executable()
 	ui.Main(func() {
+		preventAppNap("swiftpreview mcp renders previews")
 		disp := mcpserver.NewMainDispatcher()
 		srv := mcpserver.NewServer(mcpserver.Options{
 			CacheDir:        *cacheDir,
@@ -258,6 +259,7 @@ func runMCP(args []string) {
 func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills bool, initialFiles []string) {
 	exe, _ := os.Executable()
 	ui.Main(func() {
+		preventAppNap("swiftpreview mcp live window")
 		applyAppAppearance(dark)
 		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
 		var ctlSrv *ctlServer
@@ -347,6 +349,7 @@ func runShow(args []string) error {
 
 	var retErr error
 	ui.Main(func() {
+		preventAppNap("swiftpreview show live window")
 		applyAppAppearance(dark)
 		win := newLiveWindow(files, *cacheDir, dark, *watch)
 		win.depFiles = depFiles
