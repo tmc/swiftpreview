@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -1701,14 +1702,23 @@ func runGallery(args []string) error {
 		}
 
 		sigCh := make(chan os.Signal, 2)
-		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+		signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGUSR1)
 		defer signal.Stop(sigCh)
 		go func() {
-			<-sigCh
-			if ctlSrv != nil {
-				_ = ctlSrv.Close()
+			for sig := range sigCh {
+				if sig == syscall.SIGUSR1 {
+					// kill -USR1 <pid> dumps every goroutine to stderr
+					// without exiting; the Swift runtime can swallow SIGQUIT.
+					log.Printf("swiftpreview gallery: SIGUSR1: goroutine dump follows")
+					_ = pprof.Lookup("goroutine").WriteTo(os.Stderr, 2)
+					continue
+				}
+				log.Printf("swiftpreview gallery: exiting on %v", sig)
+				if ctlSrv != nil {
+					_ = ctlSrv.Close()
+				}
+				os.Exit(0)
 			}
-			os.Exit(0)
 		}()
 
 		stopExpiry := make(chan struct{})
@@ -1738,6 +1748,7 @@ func runGallery(args []string) error {
 				Render: func() ui.Viewable { return win.view() },
 			}},
 		})
+		log.Printf("swiftpreview gallery: window closed (err=%v)", runErr)
 	})
 	return runErr
 }
