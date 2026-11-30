@@ -12,17 +12,20 @@ import SwiftUI
 enum CheckpointMarkerVariant { case inline, border, separator }
 
 /// CheckpointMarker is shadcn's Marker: muted small text with an optional
-/// 16pt icon, laid out by variant.
+/// 16pt icon, laid out by variant. Highlighted, its text and rules fade
+/// toward the foreground.
 struct CheckpointMarker<Content: View>: View {
     var variant: CheckpointMarkerVariant
     var systemImage: String?
+    var highlighted: Bool
     let content: Content
     @Environment(\.theme) private var theme
 
     init(_ variant: CheckpointMarkerVariant = .inline, systemImage: String? = nil,
-         @ViewBuilder content: () -> Content) {
+         highlighted: Bool = false, @ViewBuilder content: () -> Content) {
         self.variant = variant
         self.systemImage = systemImage
+        self.highlighted = highlighted
         self.content = content()
     }
 
@@ -38,26 +41,33 @@ struct CheckpointMarker<Content: View>: View {
             if variant == .separator { rule.padding(.leading, 4) }
         }
         .font(.ui(.sm))
-        .foregroundStyle(theme.mutedForeground)
+        .foregroundStyle(highlighted ? theme.foreground : theme.mutedForeground)
         .frame(maxWidth: .infinity, minHeight: 16, alignment: .leading)
         .padding(.bottom, variant == .border ? 8 : 0)
         .overlay(alignment: .bottom) {
             if variant == .border { Separator() }
         }
+        .animation(Motion.hover, value: highlighted)
     }
 
     private var rule: some View {
-        Rectangle().fill(theme.border).frame(height: 1).frame(maxWidth: .infinity)
+        Rectangle()
+            .fill(highlighted ? theme.mutedForeground.opacity(0.5) : theme.border)
+            .frame(height: 1)
+            .frame(maxWidth: .infinity)
     }
 }
 
 /// Checkpoint is a separator marker with a label and a Restore button.
+/// Hovering it brightens the label and rules.
 struct Checkpoint: View {
     var label: String
     var restore: () -> Void
+    @State private var hovering = false
+    @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        CheckpointMarker(.separator) {
+        CheckpointMarker(.separator, highlighted: hovering && isEnabled) {
             HStack(spacing: 8) {
                 Text(label)
                 Button("Restore", action: restore)
@@ -65,6 +75,8 @@ struct Checkpoint: View {
                     .help("Keep this turn and drop every message after it")
             }
         }
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
     }
 }
 
@@ -81,9 +93,12 @@ struct CheckpointTurn: Identifiable {
 }
 
 /// CheckpointThread is a conversation whose checkpoints restore it in place.
+/// Turns fade in one after another; on Restore the dropped turns fade
+/// out, the rest close up, and a note with the removed count slides in.
 struct CheckpointThread: View {
     @State private var turns: [CheckpointTurn]
     @State private var restored: String?
+    @State private var removed = 0
     private let original: [CheckpointTurn]
     @Environment(\.theme) private var theme
 
@@ -94,36 +109,54 @@ struct CheckpointThread: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            ForEach(turns) { turn in
+            ForEach(Array(turns.enumerated()), id: \.element.id) { i, turn in
                 CheckpointTurnView(turn: turn)
+                    .staggeredAppear(index: i)
                 if let label = turn.checkpoint {
                     Checkpoint(label: label) { restore(to: turn) }
                         .disabled(turn.id == turns.last?.id)
+                        .staggeredAppear(index: i)
                 }
             }
             if let restored {
-                CheckpointMarker(systemImage: "arrow.uturn.backward") {
-                    HStack(spacing: 6) {
-                        Text("Restored to \(restored).")
-                        Button("Undo", action: undo).buttonStyle(.shadcn(.link, size: .xs))
-                    }
-                }
-                .transition(.opacity)
+                CheckpointRestoredNote(label: restored, removed: removed, undo: undo)
+                    .appearTransition(from: .top)
             }
         }
     }
 
     private func restore(to turn: CheckpointTurn) {
-        withAnimation(.easeInOut(duration: 0.25)) {
-            turns = Array(turns.prefix { $0.id <= turn.id })
+        withMotion(Motion.smooth) {
+            let kept = turns.prefix { $0.id <= turn.id }
+            removed += turns.count - kept.count
+            turns = Array(kept)
             restored = turn.checkpoint
         }
     }
 
     private func undo() {
-        withAnimation(.easeInOut(duration: 0.25)) {
+        withMotion(Motion.smooth) {
             turns = original
             restored = nil
+            removed = 0
+        }
+    }
+}
+
+/// CheckpointRestoredNote is the marker after a restore: where the thread
+/// went back to, how many messages it dropped, and Undo.
+struct CheckpointRestoredNote: View {
+    var label: String
+    var removed: Int
+    var undo: () -> Void
+
+    var body: some View {
+        CheckpointMarker(systemImage: "arrow.uturn.backward") {
+            HStack(spacing: 6) {
+                Text("Restored to \(label). \(removed) \(removed == 1 ? "message" : "messages") removed.")
+                    .numericRoll(removed)
+                Button("Undo", action: undo).buttonStyle(.shadcn(.link, size: .xs))
+            }
         }
     }
 }
@@ -172,7 +205,7 @@ private let migrationTurns = [
 ]
 
 /// CheckpointMarkers shows the Marker variants Checkpoint is built from.
-private struct CheckpointMarkers: View {
+struct CheckpointMarkers: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             CheckpointMarker(systemImage: "arrow.triangle.branch") {

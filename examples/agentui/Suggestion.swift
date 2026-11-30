@@ -44,7 +44,8 @@ let suggestionResearchPrompts: [SuggestionPrompt] = [
 // MARK: - Row
 
 /// SuggestionRow is a horizontally scrolling row of outline sm buttons
-/// that fades whichever edge has more to show.
+/// that fades whichever edge has more to show. The buttons cascade in
+/// from the leading edge when the row appears.
 struct SuggestionRow: View {
     var prompts: [SuggestionPrompt]
     var startOffset: CGFloat = 0
@@ -57,10 +58,11 @@ struct SuggestionRow: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(prompts) { p in
+                ForEach(Array(prompts.enumerated()), id: \.element.id) { i, p in
                     Button(p.text) { onSelect(p) }
                         .buttonStyle(.shadcn(.outline, size: .sm))
                         .fixedSize()
+                        .staggeredAppear(index: i)
                 }
             }
         }
@@ -69,7 +71,7 @@ struct SuggestionRow: View {
             SuggestionEdges(leading: g.contentOffset.x > 1,
                             trailing: g.contentOffset.x + g.containerSize.width < g.contentSize.width - 1)
         } action: { _, e in
-            withAnimation(.easeOut(duration: 0.15)) {
+            withMotion(Motion.hover) {
                 fadeLeading = e.leading
                 fadeTrailing = e.trailing
             }
@@ -107,6 +109,7 @@ struct SuggestionFadeMask: View {
 // MARK: - Prompt field
 
 /// SuggestionCircleButtonStyle is the rounded-full 32pt InputGroupButton.
+/// It presses in on the snappy spring and fades its fill on hover.
 struct SuggestionCircleButtonStyle: ButtonStyle {
     var filled: Bool
 
@@ -115,7 +118,7 @@ struct SuggestionCircleButtonStyle: ButtonStyle {
     }
 }
 
-private struct SuggestionCircleButton: View {
+struct SuggestionCircleButton: View {
     let label: ButtonStyleConfiguration.Label
     let pressed: Bool
     let filled: Bool
@@ -131,9 +134,11 @@ private struct SuggestionCircleButton: View {
             .background(Circle().fill(fill))
             .overlay(Circle().strokeBorder(filled ? .clear : theme.input, lineWidth: 1))
             .contentShape(Circle())
-            .offset(y: pressed ? 1 : 0)
+            .pressScale(pressed, scale: 0.94)
             .opacity(isEnabled ? 1 : 0.5)
             .onHover { hovering = $0 }
+            .animation(Motion.hover, value: hovering)
+            .animation(Motion.tween, value: isEnabled)
     }
 
     private var fill: Color {
@@ -144,11 +149,13 @@ private struct SuggestionCircleButton: View {
 }
 
 /// SuggestionPromptField is the InputGroup: a textarea with an attach
-/// and a send button under it.
+/// and a send button under it. The border tweens to the ring color and a
+/// focus ring grows in while the field is focused.
 struct SuggestionPromptField: View {
     @Binding var text: String
     var placeholder = "Ask the agent to change your code..."
     var onSubmit: () -> Void
+    @FocusState private var focused: Bool
     @Environment(\.theme) private var theme
 
     private var canSend: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -160,6 +167,7 @@ struct SuggestionPromptField: View {
                 .textFieldStyle(.plain)
                 .font(.ui(.sm))
                 .lineLimit(2...5)
+                .focused($focused)
                 .padding(12)
                 .onSubmit(onSubmit)
             HStack {
@@ -176,13 +184,16 @@ struct SuggestionPromptField: View {
         }
         .background(RoundedRectangle(cornerRadius: Theme.radius)
             .fill(theme.isDark ? theme.input.opacity(0.3) : theme.background))
-        .hairline(radius: Theme.radius, color: theme.input)
+        .hairline(radius: Theme.radius, color: focused ? theme.ring : theme.input)
+        .focusRing(focused)
+        .animation(Motion.hover, value: focused)
     }
 }
 
 // MARK: - Turn
 
-/// SuggestionTurn is the sent prompt as a muted bubble and the agent's reply.
+/// SuggestionTurn is the sent prompt as a muted bubble and the agent's
+/// reply, which follows the bubble in a beat later.
 struct SuggestionTurn: View {
     var prompt: SuggestionPrompt
     @Environment(\.theme) private var theme
@@ -192,10 +203,11 @@ struct SuggestionTurn: View {
             EndAligned {
                 MessageBubble(prompt.text, variant: .muted)
             }
+            .staggeredAppear(index: 0)
             Text(suggestionReplyText(prompt.reply, theme: theme))
                 .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
-                .transition(.opacity.combined(with: .offset(y: 6)))
+                .staggeredAppear(index: 4)
         }
     }
 }
@@ -224,7 +236,9 @@ struct SuggestionDemo: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             if let sent {
-                SuggestionTurn(prompt: sent).id(sent.id)
+                SuggestionTurn(prompt: sent)
+                    .id(sent.id)
+                    .appearTransition()
             }
             VStack(alignment: .leading, spacing: 8) {
                 SuggestionRow(prompts: prompts, startOffset: startOffset, onSelect: send)
@@ -237,7 +251,7 @@ struct SuggestionDemo: View {
     }
 
     private func send(_ p: SuggestionPrompt) {
-        withAnimation(.easeOut(duration: 0.2)) { sent = p }
+        withMotion(Motion.gentle) { sent = p }
         text = ""
     }
 

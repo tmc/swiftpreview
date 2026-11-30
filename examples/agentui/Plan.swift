@@ -16,16 +16,18 @@ struct PlanStep: Identifiable {
 }
 
 /// PlanStepLine renders one step: a check when done, a dot while running
-/// (with a shimmering title), an empty circle while pending.
+/// (with a shimmering title), an empty circle while pending. The icon
+/// morphs between states and the check bounces once when a step finishes.
 struct PlanStepLine: View {
     var step: PlanStep
     var state: PlanStepState
 
     var body: some View {
         TraceLine(status: status) {
-            TraceIcon(icon)
+            TraceIcon { PlanStepIcon(state: state) }
             TraceTitle(step.title)
         }
+        .animation(Motion.tween, value: state)
     }
 
     private var status: TraceStatus? {
@@ -36,7 +38,26 @@ struct PlanStepLine: View {
         }
     }
 
-    private var icon: String {
+}
+
+/// PlanStepIcon swaps the step's symbol with a replace effect, pulses
+/// while running and bounces once when the step is done.
+struct PlanStepIcon: View {
+    var state: PlanStepState
+    @State private var finished = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: symbol)
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.pulse, options: .repeating, isActive: state == .running && !reduceMotion)
+            .symbolEffect(.bounce, options: .speed(1.2), value: finished)
+            .onChange(of: state) { _, s in
+                if s == .done && !reduceMotion { finished += 1 }
+            }
+    }
+
+    private var symbol: String {
         switch state {
         case .pending: "circle"
         case .running: "smallcircle.filled.circle"
@@ -75,21 +96,25 @@ struct Plan<Action: View>: View {
                     TraceIcon("point.topleft.down.curvedto.point.bottomright.up")
                     TraceTitle(title)
                     TraceDescription("\(doneCount) of \(steps.count) done")
+                        .numericRoll(doneCount)
                 }
             } content: {
                 VStack(alignment: .leading, spacing: 10) {
                     if let details {
                         Text(AttributedString.inlineMarkdown(details))
                             .fixedSize(horizontal: false, vertical: true)
+                            .staggeredAppear(index: 0)
                     }
                     Trace {
                         ForEach(Array(steps.enumerated()), id: \.offset) { item in
                             PlanStepLine(step: item.element, state: state(item.offset))
+                                .staggeredAppear(index: item.offset + (details == nil ? 0 : 1))
                         }
                     }
                 }
             }
             .overlay(alignment: .topTrailing) { action }
+            .animation(Motion.snappy, value: doneCount)
         }
     }
 
@@ -109,15 +134,18 @@ extension Plan where Action == EmptyView {
 }
 
 /// PlanChat frames a plan between a user prompt and the reply.
+/// While streaming, the reply's newest word fades in behind a soft caret.
 struct PlanChat<Content: View>: View {
     var prompt: String
     var answer: String
+    var streaming: Bool
     var plan: Content
     @Environment(\.theme) private var theme
 
-    init(prompt: String, answer: String, @ViewBuilder plan: () -> Content) {
+    init(prompt: String, answer: String, streaming: Bool = false, @ViewBuilder plan: () -> Content) {
         self.prompt = prompt
         self.answer = answer
+        self.streaming = streaming
         self.plan = plan()
     }
 
@@ -128,13 +156,53 @@ struct PlanChat<Content: View>: View {
             }
             plan
             if !answer.isEmpty {
-                Text(AttributedString.inlineMarkdown(answer))
+                PlanStreamingText(markdown: answer, streaming: streaming)
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
+                    .appearTransition()
             }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
+        .animation(Motion.gentle, value: answer.isEmpty)
+    }
+}
+
+/// PlanStreamingText is inline markdown that, while streaming, draws its
+/// last word faded and ends in a softly pulsing caret, so new words seem
+/// to fade in. Under Reduce Motion the caret holds still.
+struct PlanStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(AttributedString.inlineMarkdown(markdown)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let split = markdown.lastIndex(of: " ")
+        let head = split.map { String(markdown[...$0]) } ?? ""
+        let tail = split.map { String(markdown[markdown.index(after: $0)...]) } ?? markdown
+        let fresh = Text(AttributedString.inlineMarkdown(tail)).foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(AttributedString.inlineMarkdown(head)))\(fresh)\(mark)")
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
     }
 }
 
@@ -164,7 +232,7 @@ private let poolSteps = [
 
 /// PlanStream plays a plan: the steps run one after another while the
 /// summary shimmers, then the reply streams in. Replay restarts it.
-private struct PlanStream: View {
+struct PlanStream: View {
     var prompt: String
     var title: String
     var steps: [PlanStep]
@@ -174,6 +242,7 @@ private struct PlanStream: View {
     @State private var start = Date()
     @State private var run = 0
     @State private var played = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let stepTime = 0.9
 
@@ -187,11 +256,18 @@ private struct PlanStream: View {
             HStack {
                 Spacer()
                 Button {
-                    start = Date()
-                    run += 1
-                    played = true
+                    withMotion(Motion.smooth) {
+                        start = Date()
+                        run += 1
+                        played = true
+                    }
                 } label: {
-                    Label("Replay", systemImage: "arrow.counterclockwise")
+                    Label {
+                        Text("Replay")
+                    } icon: {
+                        Image(systemName: "arrow.counterclockwise")
+                            .symbolEffect(.rotate.counterClockwise, options: .speed(2), value: reduceMotion ? 0 : run)
+                    }
                 }
                 .buttonStyle(.shadcn(.ghost, size: .sm))
             }
@@ -208,10 +284,12 @@ private struct PlanStream: View {
     private func frame(at t: Double, cycle: Int) -> some View {
         let end = Double(steps.count) * stepTime
         let a = t.isFinite ? min(max((t - end - 0.3) / 1.2, 0), 1) : 1
-        return PlanChat(prompt: prompt, answer: prefix(answer, a)) {
+        return PlanChat(prompt: prompt, answer: prefix(answer, a), streaming: a > 0 && a < 1) {
             Plan(title: title, steps: steps, states: states(at: t), streaming: t < end)
                 .id(run * 1000 + cycle)
+                .transition(.opacity)
         }
+        .animation(Motion.smooth, value: run * 1000 + cycle)
     }
 
     private func states(at t: Double) -> [PlanStepState] {
@@ -240,8 +318,9 @@ private struct PlanStream: View {
 
 /// PlanApproval shows a proposed plan with Approve and Revise actions next
 /// to its trigger. Approving starts the first step.
-private struct PlanApproval: View {
+struct PlanApproval: View {
     @State private var approved = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         PlanChat(prompt: "Fix the data race in `internal/pool` without a mutex.",
@@ -252,10 +331,11 @@ private struct PlanApproval: View {
                     HStack(spacing: 6) {
                         Button("Revise") {}
                             .buttonStyle(.shadcn(.outline, size: .xs))
-                        Button("Approve") { approved = true }
+                        Button("Approve") { withMotion(Motion.smooth) { approved = true } }
                             .buttonStyle(.shadcn(.default, size: .xs))
                     }
                     .offset(y: -4)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
                 }
             }
         }

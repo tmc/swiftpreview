@@ -29,6 +29,8 @@ struct TestResultsCounts {
     let failed: Int
     let skipped: Int
 
+    var passed: Int { total - failed - skipped }
+
     init(_ tests: [TestResultsCase]) {
         total = tests.count
         failed = tests.filter { $0.status == .failed }.count
@@ -99,7 +101,8 @@ private func testResultsPlain(_ s: String) -> String {
 // MARK: - Views
 
 /// TestResults is the run's summary line, open when a test failed, with a
-/// collapsible line per suite inside.
+/// collapsible line per suite inside. The summary's tally counts up as
+/// the results land, and the suites fade in one after another.
 struct TestResults: View {
     let suites: [TestResultsSuite]
 
@@ -108,15 +111,42 @@ struct TestResults: View {
         TraceCollapsible(defaultOpen: counts.failed > 0) {
             TraceLine(status: counts.failed > 0 ? .error : nil) {
                 TraceIcon("flask")
-                TraceTitle("Ran \(counts.text)")
+                TraceTitle("Ran \(counts.total) tests")
+                TestResultsTally(counts: counts)
             }
         } content: {
             Trace {
                 ForEach(suites.indices, id: \.self) { i in
-                    TestResultsSuiteLine(suite: suites[i])
+                    TestResultsSuiteLine(suite: suites[i]).staggeredAppear(index: i)
                 }
             }
         }
+    }
+}
+
+/// TestResultsTally is "4 passed  1 failed  1 skipped" in status colors.
+/// The numbers roll up from zero when the tally appears and roll again
+/// whenever the counts change.
+struct TestResultsTally: View {
+    let counts: TestResultsCounts
+    @State private var landed = false
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        HStack(spacing: 8) {
+            part(counts.passed, "passed", theme.success)
+            if counts.failed > 0 { part(counts.failed, "failed", theme.destructive) }
+            if counts.skipped > 0 { part(counts.skipped, "skipped", theme.mutedForeground.opacity(0.7)) }
+        }
+        .fixedSize()
+        .onAppear { withMotion(Motion.smooth.delay(Motion.quick)) { landed = true } }
+    }
+
+    private func part(_ n: Int, _ label: String, _ color: Color) -> some View {
+        let shown = landed ? n : 0
+        return Text("\(shown) \(label)")
+            .foregroundStyle(color)
+            .numericRoll(shown, animation: Motion.smooth)
     }
 }
 
@@ -134,7 +164,7 @@ struct TestResultsSuiteLine: View {
         } content: {
             Trace {
                 ForEach(suite.tests.indices, id: \.self) { i in
-                    TestResultsCaseLine(test: suite.tests[i])
+                    TestResultsCaseLine(test: suite.tests[i]).staggeredAppear(index: i)
                 }
             }
         }
@@ -164,13 +194,18 @@ struct TestResultsCaseLine: View {
     }
 }
 
-/// TestResultsRunning is the line while the run is in flight.
+/// TestResultsRunning is the line while the run is in flight; the flask
+/// pulses until the results arrive.
 struct TestResultsRunning: View {
     let command: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TraceLine(status: .running) {
-            TraceIcon("flask")
+            TraceIcon {
+                Image(systemName: "flask")
+                    .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
+            }
             TraceTitle("Running \(command)")
         }
     }
@@ -200,51 +235,94 @@ struct TestResultsDemo: View {
     }
 }
 
-private struct TestResultsTranscript: View {
+/// TestResultsTranscript is the demo at a point in time. The TimelineView
+/// above it carries no animation, so the discrete steps animate here: the
+/// run line appears, swaps for the results, and the reply streams in.
+struct TestResultsTranscript: View {
     static let thinking = 0.4
     static let runTime = 1.5
     static let replyStep = 0.012
 
     let elapsed: Double
     let replay: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var toolsEnd: Double { Self.thinking + Self.runTime }
     private var end: Double { toolsEnd + Double(testResultsReply.count) * Self.replyStep }
 
     var body: some View {
         let busy = elapsed < end
+        let thinking = elapsed < Self.thinking
         VStack(alignment: .leading, spacing: 16) {
             MessageRow(align: .end) {
                 MessageBubble(testResultsQuestion, variant: .muted)
             }
-            if elapsed >= Self.thinking {
-                assistant
+            if !thinking {
+                assistant(busy: busy).appearTransition()
             }
             Spacer(minLength: 0)
             if !busy {
                 Button("Replay", action: replay)
                     .buttonStyle(.shadcn(.outline, size: .sm))
+                    .transition(.opacity)
             }
         }
         .frame(width: 420, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: thinking)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: busy)
     }
 
-    private var assistant: some View {
+    private func assistant(busy: Bool) -> some View {
         let n = Int((elapsed - toolsEnd) / Self.replyStep)
         let text = String(testResultsReply.prefix(max(n, 0)))
+        let running = elapsed < toolsEnd
         return VStack(alignment: .leading, spacing: 16) {
-            Trace {
-                if elapsed < toolsEnd {
-                    TestResultsRunning(command: "go test ./internal/pool")
+            // The running line and the results share a slot, so one
+            // crossfades into the other instead of stacking.
+            ZStack(alignment: .topLeading) {
+                if running {
+                    TestResultsRunning(command: "go test ./internal/pool").transition(.opacity)
                 } else {
-                    TestResults(suites: testResultsDemoSuites)
+                    TestResults(suites: testResultsDemoSuites).appearTransition()
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: running)
             if !text.isEmpty {
-                Text(text).fixedSize(horizontal: false, vertical: true)
+                StreamingReply(text: text, streaming: busy).appearTransition()
             }
         }
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: text.isEmpty)
+    }
+}
+
+/// StreamingReply is the agent's reply as it streams: plain text with a
+/// caret that breathes after the last character until streaming stops.
+/// With Reduce Motion the caret holds still.
+private struct StreamingReply: View {
+    var text: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !streaming)) { tl in
+            label(caret: caretOpacity(tl.date))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func label(caret: Double) -> Text {
+        guard streaming else { return Text(verbatim: text) }
+        let mark = Text(verbatim: " ▍").foregroundStyle(theme.foreground.opacity(caret))
+        return Text("\(Text(verbatim: text))\(mark)")
+    }
+
+    private func caretOpacity(_ date: Date) -> Double {
+        if reduceMotion { return 0.7 }
+        let t = date.timeIntervalSinceReferenceDate
+        return 0.35 + 0.45 * (1 + cos(t * 2 * .pi)) / 2
     }
 }
 

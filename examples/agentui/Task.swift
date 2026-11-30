@@ -42,25 +42,45 @@ struct TaskItem: Identifiable {
     }
 }
 
-/// TaskStepLine renders one step with its icon, or a spinner while it runs.
+/// TaskStepLine renders one step with its icon, or a spinner while it
+/// runs. When the step finishes the spinner swaps for its icon, the title
+/// crossfades to the past tense and the description fades in.
 struct TaskStepLine: View {
     var step: TaskStep
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TraceLine(status: step.status) {
-            if step.status == .running {
-                TraceIcon { Spinner(size: 13) }
-            } else {
-                TraceIcon(step.status == .error ? "exclamationmark.circle" : step.systemImage)
-            }
+            TraceIcon { TaskStepIcon(step: step) }
             if step.status == .running {
                 TraceTitle(step.active ?? step.title)
             } else {
                 TraceTitle(step.title)
-                if let d = step.description { TraceDescription(d) }
+                if let d = step.description { TraceDescription(d).transition(.opacity) }
             }
         }
         .traceHoverable()
+        .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: step.status)
+    }
+}
+
+/// TaskStepIcon is a spinner while the step runs, then the step's symbol,
+/// swapped with a scale and fade; an error swaps to an exclamation mark.
+struct TaskStepIcon: View {
+    var step: TaskStep
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if step.status == .running {
+                Spinner(size: 13).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: step.status == .error ? "exclamationmark.circle" : step.systemImage)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Motion.snappy, value: step.status)
     }
 }
 
@@ -76,19 +96,23 @@ struct TaskView: View {
             TraceLine(status: task.status) { TraceTitle(task.title) }
         } content: {
             Trace {
-                ForEach(task.steps) { TaskStepLine(step: $0) }
+                ForEach(Array(task.steps.enumerated()), id: \.element.id) { i, step in
+                    TaskStepLine(step: step).staggeredAppear(index: i)
+                }
             }
         }
     }
 }
 
-/// TaskList is a Trace of tasks.
+/// TaskList is a Trace of tasks, each fading in 30 ms after the one above.
 struct TaskList: View {
     var tasks: [TaskItem]
 
     var body: some View {
         Trace {
-            ForEach(tasks) { TaskView(task: $0) }
+            ForEach(Array(tasks.enumerated()), id: \.element.id) { i, task in
+                TaskView(task: task).staggeredAppear(index: i)
+            }
         }
     }
 }
@@ -139,7 +163,7 @@ private let taskStepCount = findSteps.count + editSteps.count
 // MARK: - Chat chrome
 
 /// TaskChat lays out a user prompt, the agent's tasks and its reply.
-private struct TaskChat<Content: View>: View {
+struct TaskChat<Content: View>: View {
     var prompt: String
     var reply: String?
     let content: Content
@@ -160,7 +184,7 @@ private struct TaskChat<Content: View>: View {
                     .lineSpacing(3)
                     .foregroundStyle(theme.foreground)
                     .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
+                    .appearTransition()
             }
         }
     }
@@ -170,7 +194,7 @@ private let taskPrompt = "Add a 10 second timeout to the HTTP client in `cmd/fet
 private let taskReply = "Set `Timeout: 10 * time.Second` on the client in `internal/fetch/client.go` and added a `-timeout` flag to `cmd/fetch/main.go` that overrides it."
 
 /// TaskDemo replays the agent streaming its steps.
-private struct TaskDemo: View {
+struct TaskDemo: View {
     @State private var step = taskStepCount
     @State private var player: Task<Void, Never>?
 
@@ -193,12 +217,12 @@ private struct TaskDemo: View {
 
     private func replay() {
         player?.cancel()
-        step = 0
+        withMotion(Motion.smooth) { step = 0 }
         player = Task {
             for i in 1...taskStepCount {
                 try? await Task.sleep(for: .milliseconds(900))
                 if Task.isCancelled { return }
-                withAnimation(.easeInOut(duration: 0.2)) { step = i }
+                withMotion(Motion.smooth) { step = i }
             }
         }
     }

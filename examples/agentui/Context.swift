@@ -34,18 +34,27 @@ private let contextResearchUsage = ContextUsage(input: 98_400, output: 12_900, r
 
 // MARK: - Parts
 
-/// ContextProgress is the 4pt rounded progress track.
+/// ContextProgress is the 4pt rounded progress track. The fill glides to
+/// each new value and its tint crossfades.
 struct ContextProgress: View {
     var value: Double
     var tint: Color?
+    @State private var filled = false
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The fill grows from empty when the bar first appears.
+    private var shown: Double { filled || reduceMotion ? max(0, min(1, value)) : 0 }
 
     var body: some View {
         GeometryReader { g in
             Capsule()
                 .fill(tint ?? theme.primary)
-                .frame(width: g.size.width * max(0, min(1, value)))
+                .frame(width: g.size.width * shown)
+                .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: shown)
+                .animation(Motion.tween, value: tint)
         }
+        .onAppear { filled = true }
         .frame(height: 4)
         .background(Capsule().fill(theme.muted))
         .clipShape(Capsule())
@@ -62,21 +71,28 @@ struct ContextCard: View {
     var streaming = false
     var footer: String?
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 6) {
                 Text("Context").font(.ui(.sm, .medium))
-                if streaming { Spinner(size: 12).foregroundStyle(theme.mutedForeground) }
+                if streaming {
+                    Spinner(size: 12)
+                        .foregroundStyle(theme.mutedForeground)
+                        .transition(Motion.swap(reduceMotion: reduceMotion))
+                }
                 Spacer(minLength: 12)
                 Text("\(ContextUsage.format(usage.used)) / \(ContextUsage.format(usage.limit))")
-                    .monospacedDigit()
+                    .numericRoll(usage.used)
                     .foregroundStyle(theme.mutedForeground)
             }
+            .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: streaming)
             ContextProgress(value: usage.fraction, tint: tint)
             VStack(spacing: 4) {
-                ForEach(usage.rows, id: \.label) { row in
-                    ContextRow(label: row.label, value: ContextUsage.format(row.value))
+                ForEach(Array(usage.rows.enumerated()), id: \.element.label) { i, row in
+                    ContextRow(label: row.label, value: row.value)
+                        .staggeredAppear(index: i)
                 }
             }
             if let footer {
@@ -92,16 +108,17 @@ struct ContextCard: View {
     }
 }
 
-private struct ContextRow: View {
+/// ContextRow is one breakdown row; its count rolls as it changes.
+struct ContextRow: View {
     var label: String
-    var value: String
+    var value: Int
     @Environment(\.theme) private var theme
 
     var body: some View {
         HStack(spacing: 12) {
             Text(label).foregroundStyle(theme.mutedForeground)
             Spacer(minLength: 12)
-            Text(value).monospacedDigit()
+            Text(ContextUsage.format(value)).numericRoll(value)
         }
     }
 }
@@ -119,7 +136,7 @@ struct ContextTrigger: View {
     @State var pinned = false
 
     var body: some View {
-        Button { withAnimation(.easeOut(duration: 0.12)) { pinned.toggle() } } label: {
+        Button { withMotion(Motion.snappy) { pinned.toggle() } } label: {
             ContextTriggerLabel(usage: usage, tint: tint)
         }
         .buttonStyle(.shadcn(variant, size: .sm))
@@ -132,7 +149,8 @@ struct ContextTrigger: View {
 /// ContextHoverCard shows a card centered under (or over) its trigger, or
 /// aligned to either side, after a 10ms hover delay. It stays open while
 /// the pointer is over the card and closes 100ms after it leaves both.
-private struct ContextHoverCard<Card: View>: ViewModifier {
+/// The card rises 4pt from its edge, scaling from 96%, as it fades in.
+struct ContextHoverCard<Card: View>: ViewModifier {
     var pinned: Bool
     var edge: VerticalEdge
     var align: HorizontalAlignment
@@ -140,6 +158,7 @@ private struct ContextHoverCard<Card: View>: ViewModifier {
     @State private var overTrigger = false
     @State private var overCard = false
     @State private var shown = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         let open = pinned || shown
@@ -155,11 +174,19 @@ private struct ContextHoverCard<Card: View>: ViewModifier {
                                 .onHover { overCard = $0; update() }
                                 .padding(top ? .bottom : .top, 6)
                                 .fixedSize()
-                                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: top ? .bottom : .top)))
+                                .transition(cardTransition(top: top))
                         }
                     }
             }
+            .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: pinned)
             .zIndex(open ? 10 : 0)
+    }
+
+    private func cardTransition(top: Bool) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        return .opacity
+            .combined(with: .offset(y: top ? 4 : -4))
+            .combined(with: .scale(scale: 0.96, anchor: top ? .bottom : .top))
     }
 
     private func update() {
@@ -167,14 +194,18 @@ private struct ContextHoverCard<Card: View>: ViewModifier {
         Task {
             try? await Task.sleep(for: .milliseconds(want ? 10 : 100))
             guard want == (overTrigger || overCard) else { return }
-            withAnimation(.easeOut(duration: 0.12)) { shown = want }
+            withMotion(want ? Motion.snappy : Motion.hover) { shown = want }
         }
     }
 }
 
-private struct ContextTriggerLabel: View {
+/// ContextTriggerLabel is "8% context", with a warning icon near the
+/// limit. The percent rolls; the icon scales in and wobbles once.
+struct ContextTriggerLabel: View {
     var usage: ContextUsage
     var tint: Color?
+    @State private var warned = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 6) {
@@ -182,9 +213,13 @@ private struct ContextTriggerLabel: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(tint)
+                    .symbolEffect(.wiggle, value: warned)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+                    .onAppear { if !reduceMotion { warned += 1 } }
             }
-            Text("\(usage.percent)% context").monospacedDigit()
+            Text("\(usage.percent)% context").numericRoll(usage.percent)
         }
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: tint == nil)
     }
 }
 
@@ -192,7 +227,7 @@ private struct ContextTriggerLabel: View {
 
 /// ContextStreamingDemo grows the output count while the agent streams,
 /// so the trigger, header and bar advance together.
-private struct ContextStreamingDemo: View {
+struct ContextStreamingDemo: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 0.1)) { tl in
             let t = tl.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 12)
@@ -205,7 +240,7 @@ private struct ContextStreamingDemo: View {
 
 /// ContextComposer puts the trigger in a prompt's footer, with the card
 /// opening upward, as a research agent session might.
-private struct ContextComposer: View {
+struct ContextComposer: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -235,7 +270,7 @@ private struct ContextComposer: View {
 }
 
 /// ContextStage centers its content horizontally, py-12 like the docs demo.
-private struct ContextStage<Content: View>: View {
+struct ContextStage<Content: View>: View {
     var top: CGFloat = 28
     @ViewBuilder var content: Content
 
@@ -246,7 +281,7 @@ private struct ContextStage<Content: View>: View {
     }
 }
 
-private struct ContextNearLimit: View {
+struct ContextNearLimit: View {
     @Environment(\.theme) private var theme
 
     var body: some View {

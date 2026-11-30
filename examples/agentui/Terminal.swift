@@ -108,6 +108,7 @@ struct TerminalLine: View {
     var visibleLines: Int
     var running = false
     @State private var open: Bool?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(_ command: TerminalCommand, visibleLines: Int? = nil, running: Bool = false,
          defaultOpen: Bool? = nil) {
@@ -130,12 +131,31 @@ struct TerminalLine: View {
         let autoOpen = running && visibleLines > 0
         TraceCollapsible(isOpen: Binding(get: { open ?? autoOpen }, set: { open = $0 })) {
             TraceLine(status: running ? .running : (failed ? .error : nil)) {
-                TraceIcon("terminal")
+                TraceIcon { TerminalStatusIcon(running: running, failed: failed) }
                 TraceTitle(terminalPlain(title))
             }
+            .animation(Motion.tween, value: running)
         } content: {
+            // Each new line grows the block on the smooth spring rather
+            // than jumping a line height at a time.
             CodeBlock(output, size: .sm, wrap: true)
+                .animation(Motion.resolve(Motion.smooth, reduceMotion: reduceMotion), value: visibleLines)
         }
+    }
+}
+
+/// TerminalStatusIcon is the terminal glyph: it pulses while the command
+/// runs and morphs to a warning when the command exits non-zero.
+struct TerminalStatusIcon: View {
+    var running: Bool
+    var failed: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: failed ? "exclamationmark.triangle" : "terminal")
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.pulse, options: .repeating, isActive: running && !reduceMotion)
+            .animation(Motion.snappy, value: failed)
     }
 }
 
@@ -161,46 +181,58 @@ struct TerminalDemo: View {
     }
 }
 
-private struct TerminalTranscript: View {
+/// TerminalTranscript is the demo at a point in time. The TimelineView
+/// above it carries no animation, so each discrete step (the reply
+/// starting, a command starting, the run finishing) animates here.
+struct TerminalTranscript: View {
     let elapsed: Double
     let replay: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private let schedule = TerminalSchedule(commands: terminalCommands, reply: terminalReply)
 
     var body: some View {
         let busy = elapsed < schedule.end
+        let thinking = elapsed < TerminalSchedule.thinking
         VStack(alignment: .leading, spacing: 16) {
             MessageRow(align: .end) {
                 MessageBubble(terminalQuestion, variant: .muted)
             }
-            if elapsed >= TerminalSchedule.thinking {
-                assistant(busy: busy)
+            if !thinking {
+                assistant(busy: busy).appearTransition()
             }
             Spacer(minLength: 0)
             if !busy {
                 Button("Replay", action: replay)
                     .buttonStyle(.shadcn(.outline, size: .sm))
+                    .transition(.opacity)
             }
         }
         .frame(width: 400, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: thinking)
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: busy)
     }
 
     private func assistant(busy: Bool) -> some View {
         let last = schedule.commands.count - 1
+        let started = schedule.started(at: elapsed)
+        let text = schedule.replyText(at: elapsed)
         return VStack(alignment: .leading, spacing: 16) {
             Trace {
-                ForEach(schedule.started(at: elapsed), id: \.self) { i in
+                ForEach(started, id: \.self) { i in
                     TerminalLine(schedule.commands[i],
                                  visibleLines: schedule.lines(i, at: elapsed),
                                  running: schedule.running(i, at: elapsed),
                                  defaultOpen: busy ? nil : i == last)
+                        .appearTransition()
                 }
             }
-            let text = schedule.replyText(at: elapsed)
+            .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: started.count)
             if !text.isEmpty {
-                Text(text).fixedSize(horizontal: false, vertical: true)
+                StreamingReply(text: text, streaming: busy).appearTransition()
             }
         }
+        .animation(Motion.resolve(Motion.gentle, reduceMotion: reduceMotion), value: text.isEmpty)
     }
 }
 
@@ -217,6 +249,35 @@ struct TerminalExitCode: View {
             TerminalLine(vet, defaultOpen: true)
         }
         .frame(width: 400, alignment: .leading)
+    }
+}
+
+/// StreamingReply is the agent's reply as it streams: plain text with a
+/// caret that breathes after the last character until streaming stops.
+/// With Reduce Motion the caret holds still.
+private struct StreamingReply: View {
+    var text: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !streaming)) { tl in
+            label(caret: caretOpacity(tl.date))
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func label(caret: Double) -> Text {
+        guard streaming else { return Text(verbatim: text) }
+        let mark = Text(verbatim: " ▍").foregroundStyle(theme.foreground.opacity(caret))
+        return Text("\(Text(verbatim: text))\(mark)")
+    }
+
+    private func caretOpacity(_ date: Date) -> Double {
+        if reduceMotion { return 0.7 }
+        let t = date.timeIntervalSinceReferenceDate
+        return 0.35 + 0.45 * (1 + cos(t * 2 * .pi)) / 2
     }
 }
 

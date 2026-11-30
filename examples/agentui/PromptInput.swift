@@ -63,6 +63,7 @@ struct PromptInputGroup<Content: View>: View {
     var focused: Bool
     let content: Content
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(focused: Bool = false, @ViewBuilder content: () -> Content) {
         self.focused = focused
@@ -78,14 +79,16 @@ struct PromptInputGroup<Content: View>: View {
                 shape.fill(theme.isDark ? Color.white.opacity(0.045) : theme.background)
                     .strokeBorder(focused ? theme.ring : theme.input, lineWidth: 1)
             }
-            .background(shape.stroke(theme.ring.opacity(focused ? 0.5 : 0), lineWidth: 6))
-            .animation(.easeOut(duration: 0.15), value: focused)
+            .background(shape.stroke(theme.ring.opacity(focused ? 0.5 : 0), lineWidth: 6)
+                .scaleEffect(focused || reduceMotion ? 1 : 1.01))
+            .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: focused)
     }
 }
 
 // MARK: - Buttons
 
-/// PromptInputRoundButtonStyle is a 32pt rounded-full icon button.
+/// PromptInputRoundButtonStyle is a 32pt rounded-full icon button. It
+/// presses in on the snappy spring and fades its fill on hover.
 struct PromptInputRoundButtonStyle: ButtonStyle {
     var variant: ButtonVariant = .default
 
@@ -94,7 +97,7 @@ struct PromptInputRoundButtonStyle: ButtonStyle {
     }
 }
 
-private struct PromptInputRoundButton: View {
+struct PromptInputRoundButton: View {
     let label: ButtonStyleConfiguration.Label
     let pressed: Bool
     let variant: ButtonVariant
@@ -110,10 +113,11 @@ private struct PromptInputRoundButton: View {
             .background(Circle().fill(fill))
             .overlay(Circle().strokeBorder(variant == .outline ? stroke : .clear, lineWidth: 1))
             .contentShape(Circle())
-            .offset(y: pressed ? 1 : 0)
+            .pressScale(pressed, scale: 0.94)
             .opacity(isEnabled ? 1 : 0.5)
             .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
+            .animation(Motion.hover, value: hovering)
+            .animation(Motion.tween, value: isEnabled)
     }
 
     private var stroke: Color { theme.isDark ? theme.input : theme.border }
@@ -127,25 +131,46 @@ private struct PromptInputRoundButton: View {
 
 /// PromptInputSubmit is the send button: an arrow while ready, a spinner
 /// once submitted, a stop square while streaming and an x after an error.
+/// The symbols morph into one another, the spinner scales in and out, and
+/// the x wiggles once when a send fails.
 struct PromptInputSubmit: View {
     var status: PromptInputStatus
     var canSend: Bool
     var action: () -> Void
+    @State private var failures = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) { icon }
             .buttonStyle(PromptInputRoundButtonStyle())
             .disabled(status == .ready && !canSend)
             .help(help)
-            .animation(.easeOut(duration: 0.15), value: status)
+            .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: status)
+            .animation(Motion.tween, value: canSend)
+            .onChange(of: status) { _, s in
+                if s == .error && !reduceMotion { failures += 1 }
+            }
     }
 
-    @ViewBuilder private var icon: some View {
+    private var icon: some View {
+        ZStack {
+            if status == .submitted {
+                Spinner(size: 16).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: symbol)
+                    .font(.system(size: status == .streaming ? 10 : 14, weight: .medium))
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .symbolEffect(.wiggle, value: failures)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+    }
+
+    private var symbol: String {
         switch status {
-        case .ready: Image(systemName: "arrow.up")
-        case .submitted: Spinner(size: 16)
-        case .streaming: Image(systemName: "square.fill").font(.system(size: 10))
-        case .error: Image(systemName: "xmark")
+        case .ready, .submitted: "arrow.up"
+        case .streaming: "square.fill"
+        case .error: "xmark"
         }
     }
 
@@ -170,6 +195,7 @@ struct PromptInputMenu: View {
     @Binding var selection: String
     var variant: ButtonVariant
     private var open: OpenState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(prefix: String? = nil, groups: [PromptInputOptionGroup], width: CGFloat,
          selection: Binding<String>, variant: ButtonVariant = .outline, isOpen: Binding<Bool>? = nil) {
@@ -187,7 +213,7 @@ struct PromptInputMenu: View {
 
     var body: some View {
         Button(action: open.toggle) {
-            PromptInputMenuLabel(prefix: prefix, title: current)
+            PromptInputMenuLabel(prefix: prefix, title: current, isOpen: open.isOpen)
         }
         .buttonStyle(.shadcn(variant, size: .sm))
         .overlay(alignment: .bottomLeading) {
@@ -201,33 +227,54 @@ struct PromptInputMenu: View {
                         }
                         .padding(.top, 4)
                         .fixedSize()
-                        .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .topLeading)))
+                        .transition(menuTransition)
                     }
                 }
         }
         .zIndex(open.isOpen ? 10 : 0)
     }
+
+    // menuTransition drops the menu 4pt from the trigger as it scales up
+    // from 96% and fades; with Reduce Motion it only fades.
+    private var menuTransition: AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: -4)).combined(with: .scale(scale: 0.96, anchor: .topLeading)),
+            removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .topLeading)))
+    }
 }
 
-private struct PromptInputMenuLabel: View {
+/// PromptInputMenuLabel is the trigger's text and chevron. The chevron
+/// flips while the menu is open and a new choice crossfades in.
+struct PromptInputMenuLabel: View {
     var prefix: String?
     var title: String
+    var isOpen = false
     @Environment(\.theme) private var theme
 
     var body: some View {
         HStack(spacing: 5) {
             if let prefix { Text(prefix).foregroundStyle(theme.mutedForeground) }
             Text(title)
-            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                .contentTransition(.opacity)
+                .animation(Motion.snappy, value: title)
+            Image(systemName: "chevron.down")
+                .font(.system(size: 9, weight: .semibold))
+                .rotationEffect(.degrees(isOpen ? 180 : 0))
+                .animation(Motion.smooth, value: isOpen)
         }
     }
 }
 
-private struct PromptInputMenuContent: View {
+/// PromptInputMenuContent is the dropdown: items cascade in as it opens
+/// and the highlight slides from item to item under the pointer.
+struct PromptInputMenuContent: View {
     var groups: [PromptInputOptionGroup]
     var width: CGFloat
     var selection: String
     var choose: (String) -> Void
+    @State private var hovered: String?
+    @Namespace private var highlight
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -239,27 +286,49 @@ private struct PromptInputMenuContent: View {
                     .foregroundStyle(theme.mutedForeground)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 4)
-                ForEach(groups[i].options) { option in
-                    PromptInputMenuItem(title: option.name, selected: option.id == selection) {
-                        choose(option.id)
-                    }
+                    .staggeredAppear(index: row(i, 0) - 1)
+                ForEach(Array(groups[i].options.enumerated()), id: \.element.id) { j, option in
+                    item(option)
+                        .staggeredAppear(index: row(i, j))
                 }
             }
         }
+        .animation(Motion.snappy, value: hovered)
         .padding(4)
         .frame(width: width, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.radius).fill(theme.popover))
         .hairline(radius: Theme.radius, color: theme.foreground.opacity(0.1))
         .shadow(color: .black.opacity(theme.isDark ? 0.4 : 0.1), radius: 6, y: 3)
     }
+
+    private func item(_ option: PromptInputOption) -> some View {
+        PromptInputMenuItem(title: option.name, selected: option.id == selection,
+                            highlighted: option.id == hovered, highlight: highlight,
+                            onHover: { h in
+                                if h { hovered = option.id } else if hovered == option.id { hovered = nil }
+                            }) {
+            choose(option.id)
+        }
+    }
+
+    // row is the item's position in the whole menu, labels included, for the stagger.
+    private func row(_ group: Int, _ item: Int) -> Int {
+        groups.prefix(group).reduce(0) { $0 + $1.options.count + 1 } + item + 1
+    }
 }
 
-private struct PromptInputMenuItem: View {
+/// PromptInputMenuItem is a radio item. Its highlight is one shape shared
+/// by the menu (matchedGeometryEffect), so it slides between items; the
+/// check scales in when the item is chosen.
+struct PromptInputMenuItem: View {
     var title: String
     var selected: Bool
+    var highlighted: Bool
+    var highlight: Namespace.ID
+    var onHover: (Bool) -> Void = { _ in }
     var action: () -> Void
     @Environment(\.theme) private var theme
-    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
@@ -268,17 +337,26 @@ private struct PromptInputMenuItem: View {
                 Spacer(minLength: 8)
                 Image(systemName: "checkmark")
                     .font(.system(size: 11, weight: .semibold))
+                    .scaleEffect(selected || reduceMotion ? 1 : 0.5)
                     .opacity(selected ? 1 : 0)
+                    .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: selected)
             }
             .foregroundStyle(theme.foreground)
             .padding(.leading, 6)
             .padding(.trailing, 8)
             .frame(height: 28)
-            .background(RoundedRectangle(cornerRadius: Theme.radiusMD).fill(hovering ? theme.accent : .clear))
+            .background {
+                if highlighted {
+                    RoundedRectangle(cornerRadius: Theme.radiusMD)
+                        .fill(theme.accent)
+                        .matchedGeometryEffect(id: "highlight", in: highlight)
+                        .transition(.opacity)
+                }
+            }
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .onHover { hovering = $0 }
+        .buttonStyle(.pressable)
+        .onHover(perform: onHover)
     }
 }
 
@@ -326,7 +404,7 @@ struct PromptInput: View {
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item],
                       allowsMultipleSelection: true) { result in
             guard case .success(let urls) = result else { return }
-            withAnimation(.easeOut(duration: 0.15)) {
+            withMotion(Motion.gentle) {
                 files += urls.map { PromptInputFile(name: $0.lastPathComponent) }
             }
         }
@@ -336,7 +414,7 @@ struct PromptInput: View {
     private var dismissCatcher: some View {
         Color.black.opacity(0.001)
             .frame(width: 2400, height: 2400)
-            .onTapGesture { withAnimation(.easeOut(duration: 0.12)) { openMenu = nil } }
+            .onTapGesture { withMotion(Motion.snappy) { openMenu = nil } }
     }
 
     private func menuBinding(_ id: String) -> Binding<Bool> {
@@ -345,7 +423,7 @@ struct PromptInput: View {
 
     private var attachments: some View {
         PromptInputAttachments(files: files) { file in
-            withAnimation(.easeOut(duration: 0.15)) { files.removeAll { $0.id == file.id } }
+            withMotion(Motion.smooth) { files.removeAll { $0.id == file.id } }
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
@@ -379,22 +457,24 @@ struct PromptInput: View {
             return
         case .streaming, .error:
             run?.cancel()
-            withAnimation { status = .ready }
+            withMotion(Motion.snappy) { status = .ready }
             return
         case .ready:
             guard canSend else { return }
         }
         onSend(text)
-        text = ""
-        withAnimation(.easeOut(duration: 0.15)) { files = [] }
-        status = .submitted
+        withMotion(Motion.smooth) {
+            text = ""
+            files = []
+        }
+        withMotion(Motion.snappy) { status = .submitted }
         run = Task {
             try? await Task.sleep(for: .seconds(0.9))
             guard !Task.isCancelled else { return }
-            status = .streaming
+            withMotion(Motion.snappy) { status = .streaming }
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled else { return }
-            status = .ready
+            withMotion(Motion.snappy) { status = .ready }
         }
     }
 }
@@ -431,17 +511,20 @@ struct PromptInputTextField: View {
 
 /// PromptInputAttachments is the block-start addon: small attachment chips
 /// that wrap, each with a remove button.
+/// Chips cascade in, and scale in and out as files are added and removed.
 struct PromptInputAttachments: View {
     var files: [PromptInputFile]
     var remove: (PromptInputFile) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         FlowLayout(spacing: 8) {
-            ForEach(files) { file in
+            ForEach(Array(files.enumerated()), id: \.element.id) { i, file in
                 AttachmentChip(file.name, detail: file.detail, systemImage: file.systemImage,
                                state: file.state, compact: true) { remove(file) }
                     .fixedSize()
-                    .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    .staggeredAppear(index: i)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.9)))
             }
         }
     }
@@ -456,7 +539,7 @@ private let promptInputAttached = [
 ]
 
 /// PromptInputStage centers a 512pt-wide prompt input, like the docs demo.
-private struct PromptInputStage<Content: View>: View {
+struct PromptInputStage<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -467,7 +550,7 @@ private struct PromptInputStage<Content: View>: View {
     }
 }
 
-private struct PromptInputStreamingDemo: View {
+struct PromptInputStreamingDemo: View {
     @Environment(\.theme) private var theme
 
     var body: some View {
@@ -489,7 +572,7 @@ private struct PromptInputStreamingDemo: View {
     }
 }
 
-private struct PromptInputStatesDemo: View {
+struct PromptInputStatesDemo: View {
     @Environment(\.theme) private var theme
 
     private let states: [(String, PromptInputStatus, Bool)] = [

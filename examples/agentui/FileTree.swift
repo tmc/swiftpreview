@@ -63,16 +63,35 @@ private let fileTreeChanges: [FileTreeNode] = [
 
 // MARK: - Views
 
-/// FileTree renders nodes recursively; selection is the selected file's path.
+/// FileTree renders nodes recursively; selection is the selected file's
+/// path. The selection fill slides between files, folders open with a
+/// height and opacity tween, and sibling rows fade in 30 ms apart.
 struct FileTree: View {
     let nodes: [FileTreeNode]
     @Binding var selection: String
     var showChanges = false
+    @Namespace private var namespace
+
+    var body: some View {
+        FileTreeChildren(nodes: nodes, selection: $selection, showChanges: showChanges,
+                         namespace: namespace)
+    }
+}
+
+/// FileTreeChildren is one level of the tree: its nodes stacked, each
+/// fading in after the one above it.
+struct FileTreeChildren: View {
+    let nodes: [FileTreeNode]
+    @Binding var selection: String
+    var showChanges: Bool
+    var namespace: Namespace.ID
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(nodes) { node in
-                FileTreeItem(node: node, selection: $selection, showChanges: showChanges)
+            ForEach(Array(nodes.enumerated()), id: \.element.id) { i, node in
+                FileTreeItem(node: node, selection: $selection, showChanges: showChanges,
+                             namespace: namespace)
+                    .staggeredAppear(index: i)
             }
         }
     }
@@ -84,54 +103,78 @@ struct FileTreeItem: View {
     let node: FileTreeNode
     @Binding var selection: String
     var showChanges = false
+    var namespace: Namespace.ID
     @State private var open: Bool
-    @Environment(\.theme) private var theme
 
-    init(node: FileTreeNode, selection: Binding<String>, showChanges: Bool = false) {
+    init(node: FileTreeNode, selection: Binding<String>, showChanges: Bool = false,
+         namespace: Namespace.ID) {
         self.node = node
         _selection = selection
         self.showChanges = showChanges
+        self.namespace = namespace
         _open = State(initialValue: node.isOpen)
     }
 
     var body: some View {
         if let children = node.children {
-            VStack(alignment: .leading, spacing: 0) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { open.toggle() }
-                } label: {
-                    FileTreeRowLabel(name: node.name, systemImage: "folder") {
-                        Chevron(isOpen: open, size: 10).frame(width: 16)
-                    }
-                }
-                .buttonStyle(.shadcn(.ghost, size: .sm))
-                if open {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(children) { child in
-                            FileTreeItem(node: child, selection: $selection, showChanges: showChanges)
-                        }
-                    }
-                    .padding(.leading, 16)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-                }
-            }
-            .clipped()
+            folder(children)
         } else {
-            let selected = selection == node.path
+            FileTreeFile(node: node, selection: $selection, showChanges: showChanges,
+                         namespace: namespace)
+        }
+    }
+
+    private func folder(_ children: [FileTreeNode]) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
             Button {
-                selection = node.path
+                withMotion(Motion.smooth) { open.toggle() }
             } label: {
-                FileTreeRowLabel(name: node.name, systemImage: "doc") {
-                    EmptyView()
-                } trailing: {
-                    if showChanges { FileTreeDiffStat(added: node.added, removed: node.removed) }
+                FileTreeRowLabel(name: node.name, systemImage: "folder") {
+                    Chevron(isOpen: open, size: 10).frame(width: 16)
                 }
             }
             .buttonStyle(.shadcn(.ghost, size: .sm))
-            .background(RoundedRectangle(cornerRadius: Theme.radiusMD)
-                .fill(selected ? theme.accent : .clear))
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAddTraits(open ? .isSelected : [])
+            HeightCollapse(isOpen: open) {
+                FileTreeChildren(nodes: children, selection: $selection, showChanges: showChanges,
+                                 namespace: namespace)
+                    .padding(.leading, 16)
+            }
         }
+    }
+}
+
+/// FileTreeFile is a selectable file row. The accent fill behind the
+/// selected file is shared across the tree, so it slides from the old
+/// selection to the new one.
+struct FileTreeFile: View {
+    let node: FileTreeNode
+    @Binding var selection: String
+    var showChanges: Bool
+    var namespace: Namespace.ID
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let selected = selection == node.path
+        Button {
+            withMotion(Motion.snappy) { selection = node.path }
+        } label: {
+            FileTreeRowLabel(name: node.name, systemImage: "doc") {
+                EmptyView()
+            } trailing: {
+                if showChanges { FileTreeDiffStat(added: node.added, removed: node.removed) }
+            }
+            .foregroundStyle(selected ? theme.foreground : theme.foreground.opacity(0.85))
+        }
+        .buttonStyle(.shadcn(.ghost, size: .sm))
+        .background { if selected { fill } }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private var fill: some View {
+        RoundedRectangle(cornerRadius: Theme.radiusMD)
+            .fill(theme.accent)
+            .matchedGeometryEffect(id: "fileTreeSelection", in: namespace)
     }
 }
 
@@ -173,8 +216,12 @@ struct FileTreeDiffStat: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            if added > 0 { Text(verbatim: "+\(added)").foregroundStyle(theme.success) }
-            if removed > 0 { Text(verbatim: "−\(removed)").foregroundStyle(theme.destructive) }
+            if added > 0 {
+                Text(verbatim: "+\(added)").foregroundStyle(theme.success).numericRoll(added)
+            }
+            if removed > 0 {
+                Text(verbatim: "−\(removed)").foregroundStyle(theme.destructive).numericRoll(removed)
+            }
         }
         .font(.code(.xs))
         .monospacedDigit()
@@ -182,6 +229,11 @@ struct FileTreeDiffStat: View {
 }
 
 // MARK: - Demos
+
+/// fileTreeFiles flattens nodes to their files.
+func fileTreeFiles(_ nodes: [FileTreeNode]) -> [FileTreeNode] {
+    nodes.flatMap { $0.children.map(fileTreeFiles) ?? [$0] }
+}
 
 /// FileTreeDemo is the docs demo: every folder open, shard.go selected.
 struct FileTreeDemo: View {
@@ -195,21 +247,35 @@ struct FileTreeDemo: View {
 
 /// FileTreeChangesDemo is the tree in a card under the agent's summary,
 /// with each file's line counts and a closed folder for an unrelated edit.
+/// The header counts are summed from the tree, so they roll when it changes.
 struct FileTreeChangesDemo: View {
-    @State private var selection = "internal/pool/pool.go"
+    var nodes: [FileTreeNode]
+    @State private var selection: String
     @Environment(\.theme) private var theme
+
+    /// init shows nodes, or the demo changes when nodes is nil.
+    init(nodes: [FileTreeNode]? = nil, selection: String = "internal/pool/pool.go") {
+        self.nodes = nodes ?? fileTreeChanges
+        _selection = State(initialValue: selection)
+    }
+
+    private var files: [FileTreeNode] { fileTreeFiles(nodes) }
+    private var fileCount: Int { files.count }
+    private var totals: (added: Int, removed: Int) {
+        files.reduce((0, 0)) { ($0.0 + $1.added, $0.1 + $1.removed) }
+    }
 
     var body: some View {
         Card(padding: 8, spacing: 4) {
             HStack(spacing: 8) {
-                Text("5 files changed").font(.ui(.sm, .medium))
+                Text("\(fileCount) files changed").font(.ui(.sm, .medium)).numericRoll(fileCount)
                 Spacer()
-                FileTreeDiffStat(added: 84, removed: 15)
+                FileTreeDiffStat(added: totals.added, removed: totals.removed)
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             Separator().padding(.horizontal, -8)
-            FileTree(nodes: fileTreeChanges, selection: $selection, showChanges: true)
+            FileTree(nodes: nodes, selection: $selection, showChanges: true)
                 .padding(.top, 4)
         }
         .frame(width: 360)

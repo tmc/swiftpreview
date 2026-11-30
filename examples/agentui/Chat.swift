@@ -176,34 +176,46 @@ func chatInlineText(_ markdown: String, theme: Theme) -> AttributedString {
     return a
 }
 
-/// ChatMarkdown renders a reply's blocks.
+/// ChatMarkdown renders a reply's blocks. While streaming, new blocks and
+/// bullets lift in and the last line ends in a soft caret.
 struct ChatMarkdown: View {
     var blocks: [ChatMarkdownBlock]
+    var streaming: Bool
     @Environment(\.theme) private var theme
 
-    init(_ markdown: String) { blocks = ChatMarkdownBlock.parse(markdown) }
+    init(_ markdown: String, streaming: Bool = false) {
+        blocks = ChatMarkdownBlock.parse(markdown)
+        self.streaming = streaming
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            ForEach(blocks.indices, id: \.self) { i in block(blocks[i]) }
+            ForEach(blocks.indices, id: \.self) { i in
+                block(blocks[i], last: streaming && i == blocks.count - 1)
+                    .appearTransition()
+            }
         }
         .lineSpacing(3)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .animation(Motion.gentle, value: blocks.count)
     }
 
-    @ViewBuilder private func block(_ b: ChatMarkdownBlock) -> some View {
+    @ViewBuilder private func block(_ b: ChatMarkdownBlock, last: Bool) -> some View {
         switch b {
         case .paragraph(let s):
-            Text(chatInlineText(s, theme: theme)).fixedSize(horizontal: false, vertical: true)
+            ChatStreamingText(markdown: s, streaming: last).fixedSize(horizontal: false, vertical: true)
         case .bullets(let items):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(items, id: \.self) { item in
+                ForEach(items.indices, id: \.self) { j in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•").foregroundStyle(theme.mutedForeground)
-                        Text(chatInlineText(item, theme: theme)).fixedSize(horizontal: false, vertical: true)
+                        ChatStreamingText(markdown: items[j], streaming: last && j == items.count - 1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .appearTransition()
                 }
             }
+            .animation(Motion.gentle, value: items.count)
             .padding(.leading, 4)
         case .code(let code, let lang):
             CodeBlock(code, language: CodeLanguage(name: lang), title: lang.isEmpty ? nil : lang, size: .sm)
@@ -211,10 +223,87 @@ struct ChatMarkdown: View {
     }
 }
 
+/// ChatStreamingText is a paragraph of reply markdown, with `code` spans
+/// tinted. While streaming, its last word is drawn faded and it ends in a
+/// softly pulsing caret, so new words seem to fade in. Under Reduce Motion
+/// the caret holds still.
+struct ChatStreamingText: View {
+    var markdown: String
+    var streaming: Bool
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    // The branches swap without a transition, so a finished paragraph
+    // never crossfades with a stale streaming copy of itself. A paused
+    // TimelineView can hold stale content, so Reduce Motion skips it.
+    var body: some View {
+        if streaming && !reduceMotion {
+            TimelineView(.animation) { tl in text(caret: caretOpacity(tl.date)) }
+                .transition(.identity)
+        } else if streaming {
+            text(caret: 1).transition(.identity)
+        } else {
+            Text(chatInlineText(markdown, theme: theme)).transition(.identity)
+        }
+    }
+
+    private func text(caret: Double) -> Text {
+        let md = balanced(markdown)
+        let split = md.lastIndex(of: " ")
+        let head = split.map { String(md[...$0]) } ?? ""
+        let tail = split.map { String(md[md.index(after: $0)...]) } ?? md
+        let fresh = Text(chatInlineText(tail, theme: theme)).foregroundStyle(.secondary)
+        let mark = Text("\u{258F}").foregroundStyle(theme.mutedForeground.opacity(caret))
+        return Text("\(Text(chatInlineText(head, theme: theme)))\(fresh)\(mark)")
+    }
+
+    // balanced drops the backtick of a half-streamed `code span so it
+    // does not flash as a literal character.
+    private func balanced(_ s: String) -> String {
+        guard s.filter({ $0 == "`" }).count % 2 == 1, let i = s.lastIndex(of: "`") else { return s }
+        var t = s
+        t.remove(at: i)
+        return t
+    }
+
+    private func caretOpacity(_ d: Date) -> Double {
+        let t = d.timeIntervalSinceReferenceDate
+        return 0.35 + 0.65 * (0.5 + 0.5 * cos(t * 2 * .pi / 1.1))
+    }
+}
+
 // MARK: - Steps
 
+/// ChatStepIcon swaps a spinner for the done symbol (scale and fade) and
+/// bounces the symbol once when the step succeeds.
+struct ChatStepIcon: View {
+    var running: Bool
+    var systemImage: String
+    var failed = false
+    @State private var finished = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if running {
+                Spinner(size: 14).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: systemImage)
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .symbolEffect(.bounce, options: .speed(1.2), value: finished)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: running)
+        .onChange(of: running) { _, r in
+            if !r && !failed && !reduceMotion { finished += 1 }
+        }
+    }
+}
+
 /// ChatReasoningRow is "Thinking" (open, shimmering) while it runs and a
-/// collapsed "Thought" after, unless the person toggled it.
+/// collapsed "Thought" after, unless the person toggled it. The spinner
+/// turns into a check and the body folds away as thinking ends.
 struct ChatReasoningRow: View {
     var text: String
     var running: Bool
@@ -223,39 +312,46 @@ struct ChatReasoningRow: View {
     var body: some View {
         TraceCollapsible(isOpen: Binding(get: { open ?? running }, set: { open = $0 })) {
             TraceLine(status: running ? .running : nil) {
-                TraceIcon { if running { Spinner(size: 14) } else { Image(systemName: "checkmark.circle") } }
+                TraceIcon { ChatStepIcon(running: running, systemImage: "checkmark.circle") }
                 TraceTitle(running ? "Thinking" : "Thought")
+                    .contentTransition(.opacity)
             }
         } content: {
             Text(text).fixedSize(horizontal: false, vertical: true)
         }
+        .animation(Motion.smooth, value: running)
     }
 }
 
 /// ChatCommandRow is "Running" while the command runs, then a collapsible
 /// "Ran" (or destructive "Failed to run") with the output in a code block.
+/// It keeps one structure throughout, so when the command ends the title
+/// crossfades, the color tweens, and a failure's output grows open.
 struct ChatCommandRow: View {
     var command: String
     var output: String
     var running: Bool
     var failed: Bool
+    @State private var open: Bool?
 
     var body: some View {
-        if running {
-            TraceLine(status: .running) {
-                TraceIcon("terminal")
-                TraceTitle("Running `\(command)`")
-            }
-        } else {
-            TraceCollapsible(defaultOpen: failed) {
-                TraceLine(status: failed ? .error : nil) {
-                    TraceIcon("terminal")
-                    TraceTitle("\(failed ? "Failed to run" : "Ran") `\(command)`")
+        TraceCollapsible(isOpen: Binding(get: { !running && (open ?? failed) }, set: { open = $0 })) {
+            TraceLine(status: running ? .running : failed ? .error : nil) {
+                TraceIcon {
+                    ChatStepIcon(running: running, systemImage: "terminal", failed: failed)
                 }
-            } content: {
-                CodeBlock(output, size: .sm, variant: failed ? .destructive : .default, wrap: true)
+                TraceTitle(title)
+                    .contentTransition(.opacity)
             }
+        } content: {
+            CodeBlock(output, size: .sm, variant: failed ? .destructive : .default, wrap: true)
         }
+        .animation(Motion.smooth, value: running)
+    }
+
+    private var title: String {
+        if running { return "Running `\(command)`" }
+        return "\(failed ? "Failed to run" : "Ran") `\(command)`"
     }
 }
 
@@ -267,23 +363,28 @@ struct ChatAssistantTurn: View {
     var progress: ChatProgress
 
     var body: some View {
+        let streaming = progress.shownChars < turn.reply.count
         VStack(alignment: .leading, spacing: 12) {
             if turn.reasoning != nil || turn.command != nil {
                 Trace {
-                if let r = turn.reasoning {
-                    ChatReasoningRow(text: r, running: progress.thinking)
+                    if let r = turn.reasoning {
+                        ChatReasoningRow(text: r, running: progress.thinking)
+                    }
+                    if progress.showCommand, let command = turn.command {
+                        ChatCommandRow(command: command, output: turn.output,
+                                       running: progress.commandRunning, failed: turn.failed)
+                            .appearTransition()
+                    }
                 }
-                if progress.showCommand, let command = turn.command {
-                    ChatCommandRow(command: command, output: turn.output,
-                                   running: progress.commandRunning, failed: turn.failed)
-                }
-                }
+                .animation(Motion.gentle, value: progress.showCommand)
             }
             if progress.shownChars > 0 {
-                ChatMarkdown(progress.shownChars >= turn.reply.count
-                             ? turn.reply : String(turn.reply.prefix(progress.shownChars)))
+                ChatMarkdown(streaming ? String(turn.reply.prefix(progress.shownChars)) : turn.reply,
+                             streaming: streaming)
+                    .appearTransition()
             }
         }
+        .animation(Motion.gentle, value: progress.shownChars > 0)
     }
 }
 
@@ -295,6 +396,7 @@ struct ChatTurnView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             EndAligned { MessageBubble(turn.user, variant: .muted) }
+                .staggeredAppear(index: 0)
             if let started {
                 TimelineView(.animation) { tl in
                     ChatAssistantTurn(turn: turn,
@@ -309,11 +411,14 @@ struct ChatTurnView: View {
 
 // MARK: - Chrome
 
-/// ChatHeader is the title, subtitle and reset button.
+/// ChatHeader is the title, subtitle and reset button, whose arrow turns
+/// once per reset.
 struct ChatHeader: View {
     var busy: Bool
     var onReset: () -> Void
+    @State private var resets = 0
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(alignment: .top) {
@@ -322,7 +427,13 @@ struct ChatHeader: View {
                 Text("Ask the agent to change your code.").foregroundStyle(theme.mutedForeground)
             }
             Spacer()
-            Button(action: onReset) { Image(systemName: "arrow.clockwise") }
+            Button {
+                if !reduceMotion { resets += 1 }
+                onReset()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .symbolEffect(.rotate.clockwise, options: .speed(2), value: resets)
+            }
                 .buttonStyle(.shadcn(.outline, size: .icon))
                 .disabled(busy)
                 .help("Reset")
@@ -330,7 +441,8 @@ struct ChatHeader: View {
     }
 }
 
-/// ChatEmptyState is shown before the first message.
+/// ChatEmptyState is shown before the first message. Its icon, title and
+/// hint lift in one after another.
 struct ChatEmptyState: View {
     @Environment(\.theme) private var theme
 
@@ -341,31 +453,42 @@ struct ChatEmptyState: View {
                 .frame(width: 32, height: 32)
                 .background(RoundedRectangle(cornerRadius: Theme.radius).fill(theme.muted))
                 .padding(.bottom, 4)
+                .staggeredAppear(index: 0)
             Text("What should we build?").font(.ui(.base, .medium))
+                .staggeredAppear(index: 2)
             Text("The agent can read your code, run commands and make changes. Press send to start.")
                 .foregroundStyle(theme.mutedForeground)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 300)
+                .staggeredAppear(index: 4)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-/// ChatAddMenu is the "+" button and its popover of context sources.
+/// ChatAddMenu is the "+" button and its popover of context sources. The
+/// plus turns into an x while the popover is open.
 struct ChatAddMenu: View {
     @State private var shown = false
     @Environment(\.theme) private var theme
 
     var body: some View {
-        Button { shown.toggle() } label: { Image(systemName: "plus") }
+        Button { withMotion(Motion.snappy) { shown.toggle() } } label: {
+            Image(systemName: "plus")
+                .rotationEffect(.degrees(shown ? 45 : 0))
+                .animation(Motion.snappy, value: shown)
+        }
             .buttonStyle(.shadcn(.outline, size: .icon))
             .help("Add context")
             .popover(isPresented: $shown, arrowEdge: .top) {
                 VStack(alignment: .leading, spacing: 2) {
                     ChatMenuItem(title: "Add Photos & Files", systemImage: "paperclip")
+                        .staggeredAppear(index: 0)
                     Separator().padding(.vertical, 4)
                     ChatMenuItem(title: "Deep Research", systemImage: "binoculars")
+                        .staggeredAppear(index: 1)
                     ChatMenuItem(title: "Web Search", systemImage: "globe")
+                        .staggeredAppear(index: 2)
                 }
                 .padding(4)
                 .frame(width: 176)
@@ -373,28 +496,40 @@ struct ChatAddMenu: View {
     }
 }
 
+/// ChatMenuItem is one row of the add menu; its highlight fades in under
+/// the pointer and it presses in when clicked.
 struct ChatMenuItem: View {
     var title: String
     var systemImage: String
+    var action: () -> Void = {}
     @State private var hovering = false
     @Environment(\.theme) private var theme
 
     var body: some View {
-        Label(title, systemImage: systemImage)
-            .font(.ui(.sm))
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Theme.radiusMD).fill(hovering ? theme.accent : .clear))
-            .onHover { hovering = $0 }
+        Button(action: action) {
+            Label(title, systemImage: systemImage)
+                .font(.ui(.sm))
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: Theme.radiusMD).fill(theme.accent.opacity(hovering ? 1 : 0)))
+        }
+        .buttonStyle(.pressable)
+        .onHover { hovering = $0 }
+        .animation(Motion.hover, value: hovering)
     }
 }
 
-/// ChatPromptField is the InputGroup: a textarea, "+" and send.
+/// ChatPromptField is the InputGroup: a textarea, "+" and send. The border
+/// tweens to the ring color and a focus ring grows in while focused; send
+/// turns into a spinner while the agent replies.
 struct ChatPromptField: View {
     @Binding var text: String
     var canSend: Bool
+    var busy = false
     var onSend: () -> Void
+    @FocusState private var focused: Bool
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -403,26 +538,41 @@ struct ChatPromptField: View {
                 .textFieldStyle(.plain)
                 .font(.ui(.sm))
                 .lineLimit(2...4)
+                .focused($focused)
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
                 .onSubmit { if canSend { onSend() } }
             HStack {
                 ChatAddMenu()
                 Spacer()
-                Button(action: onSend) { Image(systemName: "arrow.up") }
+                Button(action: onSend) { sendIcon }
                     .buttonStyle(.shadcn(size: .icon))
                     .disabled(!canSend)
-                    .help("Send")
+                    .help(busy ? "Working" : "Send")
             }
             .padding(8)
         }
         .background(RoundedRectangle(cornerRadius: Theme.radius)
             .fill(theme.isDark ? theme.input.opacity(0.3) : theme.background))
-        .hairline(radius: Theme.radius, color: theme.input)
+        .hairline(radius: Theme.radius, color: focused ? theme.ring : theme.input)
+        .focusRing(focused)
+        .animation(Motion.hover, value: focused)
+    }
+
+    private var sendIcon: some View {
+        ZStack {
+            if busy {
+                Spinner(size: 15).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: "arrow.up").transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .animation(Motion.resolve(Motion.snappy, reduceMotion: reduceMotion), value: busy)
     }
 }
 
-/// ChatScrollButton is the round outline arrow that jumps back to the live edge.
+/// ChatScrollButton is the round outline arrow that jumps back to the live
+/// edge. Its fill fades on hover and it presses in.
 struct ChatScrollButton: View {
     var action: () -> Void
     @Environment(\.theme) private var theme
@@ -438,8 +588,9 @@ struct ChatScrollButton: View {
                 .shadow(color: .black.opacity(theme.isDark ? 0.3 : 0.08), radius: 3, y: 1)
                 .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(PressableButtonStyle(scale: 0.92))
         .onHover { hovering = $0 }
+        .animation(Motion.hover, value: hovering)
         .help("Scroll to bottom")
     }
 }
@@ -477,14 +628,18 @@ struct ChatThread: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ChatHeader(busy: busy, onReset: reset).padding([.horizontal, .top], 24)
-            if turns.isEmpty {
-                ChatEmptyState()
-            } else {
-                thread
+            ZStack {
+                if turns.isEmpty {
+                    ChatEmptyState().transition(.opacity)
+                } else {
+                    thread.transition(.opacity)
+                }
             }
-            ChatPromptField(text: text, canSend: canSend, onSend: send)
+            .frame(maxHeight: .infinity)
+            ChatPromptField(text: text, canSend: canSend, busy: busy, onSend: send)
                 .padding([.horizontal, .bottom], 24)
         }
+        .animation(Motion.smooth, value: turns.isEmpty)
         .task(id: active) { await finishActive() }
     }
 
@@ -493,6 +648,7 @@ struct ChatThread: View {
             VStack(alignment: .leading, spacing: 24) {
                 ForEach(turns.indices, id: \.self) { i in
                     ChatTurnView(turn: turns[i], started: i == turns.count - 1 ? active : nil)
+                        .appearTransition()
                 }
             }
             .padding(.horizontal, 24)
@@ -507,16 +663,16 @@ struct ChatThread: View {
             ChatScrollEdges(top: g.contentOffset.y <= 1,
                             bottom: g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 12)
         } action: { _, e in
-            withAnimation(.easeOut(duration: 0.15)) {
+            withMotion(Motion.hover) {
                 atTop = e.top
                 atBottom = e.bottom
             }
         }
         .overlay(alignment: .bottom) {
             if !atBottom {
-                ChatScrollButton { withAnimation { position.scrollTo(edge: .bottom) } }
+                ChatScrollButton { withMotion(Motion.smooth) { position.scrollTo(edge: .bottom) } }
                     .padding(.bottom, 8)
-                    .transition(.opacity)
+                    .toastTransition(edge: .bottom)
             }
         }
     }
@@ -527,7 +683,7 @@ struct ChatThread: View {
         var turn = turns.count < script.count ? script[turns.count] : chatFallback(typed)
         turn.user = typed
         draft = nil
-        withAnimation(.easeOut(duration: 0.2)) {
+        withMotion(Motion.gentle) {
             turns.append(turn)
             active = Date()
         }
@@ -535,8 +691,10 @@ struct ChatThread: View {
 
     private func reset() {
         draft = nil
-        active = nil
-        withAnimation { turns = [] }
+        withMotion(Motion.smooth) {
+            active = nil
+            turns = []
+        }
     }
 
     private func finishActive() async {
@@ -544,7 +702,7 @@ struct ChatThread: View {
         let left = ChatTiming.total(last) - Date().timeIntervalSince(start)
         try? await Task.sleep(for: .seconds(max(0, left)))
         guard !Task.isCancelled else { return }
-        active = nil
+        withMotion(Motion.snappy) { active = nil }
     }
 }
 
