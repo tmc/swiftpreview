@@ -189,6 +189,516 @@ struct Separator: View {
     }
 }
 
+// MARK: - Motion
+
+/// Motion is the shared motion vocabulary. Every state change animates,
+/// with restraint: micro-interactions take 120–300 ms and only success
+/// confirmations bounce.
+///
+///	withMotion(Motion.snappy) { isOn.toggle() }           // presses, toggles
+///	withMotion(Motion.smooth) { isOpen.toggle() }         // layout, expansion
+///	row.appearTransition()                                // insertions
+///	Text(count, format: .number).numericRoll(count)      // numbers
+///
+/// The view helpers read accessibilityReduceMotion and fall back to
+/// opacity-only changes; withMotion reads the system setting.
+enum Motion {
+    /// quick is press feedback and hover-in, in seconds.
+    static let quick: Double = 0.12
+    /// standard is toggles and color tweens, in seconds.
+    static let standard: Double = 0.2
+    /// slow is expansion and appearance, in seconds.
+    static let slow: Double = 0.3
+    /// stagger is the delay between successive list items, in seconds.
+    static let stagger: Double = 0.03
+    /// maxStaggered caps the stagger so long lists still land quickly.
+    static let maxStaggered = 8
+
+    /// snappy is a critically damped spring for presses, toggles and selection.
+    static var snappy: Animation { .spring(duration: 0.2, bounce: 0) }
+    /// smooth is the spring for layout: expand, collapse, reorder.
+    static var smooth: Animation { .spring(duration: 0.3, bounce: 0) }
+    /// gentle is a slower, softer spring for things appearing.
+    static var gentle: Animation { .spring(duration: 0.35, bounce: 0) }
+    /// bouncy is for success confirmations only.
+    static var bouncy: Animation { .spring(duration: 0.4, bounce: 0.35) }
+    /// hover fades backgrounds and borders under the pointer.
+    static var hover: Animation { .easeOut(duration: 0.15) }
+    /// tween crossfades colors on status and variant changes.
+    static var tween: Animation { .easeInOut(duration: standard) }
+    /// reduced replaces movement when Reduce Motion is on.
+    static var reduced: Animation { .easeInOut(duration: 0.15) }
+
+    /// staggered delays base by index × stagger, capped at maxStaggered.
+    static func staggered(_ index: Int, _ base: Animation = gentle) -> Animation {
+        base.delay(Double(min(max(index, 0), maxStaggered)) * stagger)
+    }
+
+    /// prefersReducedMotion reports the system Reduce Motion setting.
+    static var prefersReducedMotion: Bool {
+        NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    }
+
+    /// resolve returns reduced in place of a when reduceMotion is set.
+    static func resolve(_ a: Animation, reduceMotion: Bool) -> Animation {
+        reduceMotion ? reduced : a
+    }
+
+    /// insertion moves up 6pt and fades in; removal fades out.
+    /// For messages, rows and tool calls.
+    static func insertion(edge: Edge = .bottom, distance: CGFloat = 6,
+                          reduceMotion: Bool = false) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        return .asymmetric(insertion: .opacity.combined(with: .offset(offset(edge, distance))),
+                           removal: .opacity)
+    }
+
+    /// toast rises 12pt, scales from 96% and fades in; it shrinks
+    /// slightly as it fades out.
+    static func toast(edge: VerticalEdge = .bottom, reduceMotion: Bool = false) -> AnyTransition {
+        if reduceMotion { return .opacity }
+        let anchor: UnitPoint = edge == .bottom ? .bottom : .top
+        let dy: CGFloat = edge == .bottom ? 12 : -12
+        return .asymmetric(
+            insertion: .opacity.combined(with: .offset(y: dy)).combined(with: .scale(scale: 0.96, anchor: anchor)),
+            removal: .opacity.combined(with: .scale(scale: 0.98, anchor: anchor)))
+    }
+
+    /// swap scales and fades, for one icon or spinner replacing another.
+    static func swap(reduceMotion: Bool = false) -> AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.6))
+    }
+
+    private static func offset(_ edge: Edge, _ d: CGFloat) -> CGSize {
+        switch edge {
+        case .top: CGSize(width: 0, height: -d)
+        case .bottom: CGSize(width: 0, height: d)
+        case .leading: CGSize(width: -d, height: 0)
+        case .trailing: CGSize(width: d, height: 0)
+        }
+    }
+}
+
+/// withMotion is withAnimation that swaps in Motion.reduced when the
+/// system Reduce Motion setting is on.
+@discardableResult
+func withMotion<R>(_ animation: Animation = Motion.smooth, _ body: () throws -> R) rethrows -> R {
+    try withAnimation(Motion.resolve(animation, reduceMotion: Motion.prefersReducedMotion), body)
+}
+
+/// RevealLayout reports fraction × its child's natural height and pins
+/// the child to its top, so animating fraction tweens the height.
+struct RevealLayout: Layout {
+    var fraction: CGFloat
+
+    var animatableData: CGFloat {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let s = subviews.first?.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil)) ?? .zero
+        return CGSize(width: s.width, height: s.height * fraction)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading,
+                              proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+
+/// HeightCollapse shows content while isOpen, tweening its height and
+/// opacity together as it opens and closes, even when isOpen changes
+/// outside an animation. Content stays mounted while it collapses and is
+/// removed once closed. Closed, it is zero height, but a stack still adds
+/// its spacing around it: put spacing inside the content instead.
+/// With Reduce Motion the height snaps and only the opacity fades.
+///
+///	HeightCollapse(isOpen: expanded) { ToolOutput(call).padding(.top, 8) }
+struct HeightCollapse<Content: View>: View {
+    var isOpen: Bool
+    var animation: Animation
+    let content: Content
+    @State private var mounted: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(isOpen: Bool, animation: Animation = Motion.smooth, @ViewBuilder content: () -> Content) {
+        self.isOpen = isOpen
+        self.animation = animation
+        self.content = content()
+        _mounted = State(initialValue: isOpen)
+    }
+
+    var body: some View {
+        RevealLayout(fraction: isOpen ? 1 : 0) {
+            if isOpen || mounted { content }
+        }
+        .mask { Rectangle().padding(.horizontal, -24) }
+        .animation(reduceMotion ? nil : animation, value: isOpen)
+        .opacity(isOpen ? 1 : 0)
+        .animation(reduceMotion ? Motion.reduced : animation, value: isOpen)
+        .allowsHitTesting(isOpen)
+        .accessibilityHidden(!isOpen)
+        .task(id: isOpen) {
+            if isOpen {
+                mounted = true
+                return
+            }
+            try? await Task.sleep(for: .seconds(0.6))
+            if !Task.isCancelled { mounted = false }
+        }
+    }
+}
+
+extension View {
+    /// appearTransition is the insertion transition for messages, rows,
+    /// toasts and tool calls: a short move from edge plus a fade.
+    func appearTransition(from edge: Edge = .bottom, distance: CGFloat = 6) -> some View {
+        modifier(AppearTransition(edge: edge, distance: distance))
+    }
+
+    /// toastTransition rises, scales and fades a toast in from edge.
+    func toastTransition(edge: VerticalEdge = .bottom) -> some View {
+        modifier(ToastTransition(edge: edge))
+    }
+
+    /// staggeredAppear fades and lifts the view in after index × 30 ms,
+    /// once on appear and again whenever isVisible turns true.
+    ///
+    ///	ForEach(rows.indices, id: \.self) { i in Row(rows[i]).staggeredAppear(index: i) }
+    func staggeredAppear(index: Int, isVisible: Bool = true) -> some View {
+        modifier(StaggeredAppear(index: index, isVisible: isVisible))
+    }
+
+    /// pressScale shrinks the view to scale while pressed, on a snappy spring.
+    func pressScale(_ isPressed: Bool, scale: CGFloat = 0.97) -> some View {
+        modifier(PressScale(isPressed: isPressed, scale: scale))
+    }
+
+    /// hoverHighlight fades a muted rounded background in under the
+    /// pointer. Pass active to drive it from outside instead.
+    func hoverHighlight(radius: CGFloat = Theme.radiusMD, active: Bool? = nil) -> some View {
+        modifier(HoverHighlight(radius: radius, active: active))
+    }
+
+    /// focusRing animates a 3pt ring in around the view while focused.
+    func focusRing(_ isFocused: Bool, radius: CGFloat = Theme.radius) -> some View {
+        modifier(FocusRing(isFocused: isFocused, radius: radius))
+    }
+
+    /// numericRoll rolls the digits of a Text when value changes.
+    ///
+    ///	Text("\(tokens) tokens").numericRoll(tokens)
+    func numericRoll(_ value: some BinaryInteger, animation: Animation = Motion.snappy) -> some View {
+        modifier(NumericRoll(value: Double(value), animation: animation))
+    }
+
+    /// numericRoll rolls the digits of a Text when value changes.
+    func numericRoll(_ value: some BinaryFloatingPoint, animation: Animation = Motion.snappy) -> some View {
+        modifier(NumericRoll(value: Double(value), animation: animation))
+    }
+
+    /// selectionPill draws the sliding selection background behind the
+    /// selected item; items sharing a namespace slide it between them.
+    ///
+    ///	Text(tab).selectionPill(tab == selected, in: ns)
+    func selectionPill(_ isSelected: Bool, in namespace: Namespace.ID, id: AnyHashable = "selection",
+                       radius: CGFloat = Theme.radiusMD) -> some View {
+        modifier(SelectionPill(isSelected: isSelected, namespace: namespace, id: id, radius: radius))
+    }
+}
+
+struct AppearTransition: ViewModifier {
+    var edge: Edge
+    var distance: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.transition(Motion.insertion(edge: edge, distance: distance, reduceMotion: reduceMotion))
+    }
+}
+
+struct ToastTransition: ViewModifier {
+    var edge: VerticalEdge
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.transition(Motion.toast(edge: edge, reduceMotion: reduceMotion))
+    }
+}
+
+struct StaggeredAppear: ViewModifier {
+    var index: Int
+    var isVisible: Bool
+    @State private var appeared = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let shown = appeared && isVisible
+        content
+            .opacity(shown ? 1 : 0)
+            .offset(y: shown || reduceMotion ? 0 : 6)
+            .animation(Motion.resolve(Motion.staggered(index), reduceMotion: reduceMotion), value: shown)
+            .onAppear { appeared = true }
+    }
+}
+
+struct PressScale: ViewModifier {
+    var isPressed: Bool
+    var scale: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isPressed && !reduceMotion ? scale : 1)
+            .opacity(isPressed && reduceMotion ? 0.8 : 1)
+            .animation(Motion.snappy, value: isPressed)
+    }
+}
+
+struct HoverHighlight: ViewModifier {
+    var radius: CGFloat
+    var active: Bool?
+    @State private var hovering = false
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View {
+        let on = active ?? hovering
+        content
+            .background(RoundedRectangle(cornerRadius: radius)
+                .fill(theme.muted.opacity(on ? (theme.isDark ? 0.6 : 1) : 0)))
+            .onHover { hovering = $0 }
+            .animation(Motion.hover, value: on)
+    }
+}
+
+struct FocusRing: ViewModifier {
+    var isFocused: Bool
+    var radius: CGFloat
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            RoundedRectangle(cornerRadius: radius + 3)
+                .strokeBorder(theme.ring.opacity(0.5), lineWidth: 3)
+                .padding(-3)
+                .scaleEffect(isFocused || reduceMotion ? 1 : 1.04)
+                .opacity(isFocused ? 1 : 0)
+                .animation(Motion.snappy, value: isFocused)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+struct NumericRoll: ViewModifier {
+    var value: Double
+    var animation: Animation
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .monospacedDigit()
+            .contentTransition(reduceMotion ? .opacity : .numericText(value: value))
+            .animation(Motion.resolve(animation, reduceMotion: reduceMotion), value: value)
+    }
+}
+
+struct SelectionPill: ViewModifier {
+    var isSelected: Bool
+    var namespace: Namespace.ID
+    var id: AnyHashable
+    var radius: CGFloat
+    @Environment(\.theme) private var theme
+
+    func body(content: Content) -> some View {
+        content.background {
+            if isSelected {
+                RoundedRectangle(cornerRadius: radius)
+                    .fill(theme.isDark ? theme.input.opacity(0.6) : theme.background)
+                    .hairline(radius: radius, color: theme.isDark ? theme.input : .clear)
+                    .shadow(color: .black.opacity(theme.isDark ? 0 : 0.08), radius: 1.5, y: 1)
+                    .matchedGeometryEffect(id: id, in: namespace)
+            }
+        }
+    }
+}
+
+/// PressableButtonStyle is a plain button that scales on press, for
+/// custom rows and cards: .buttonStyle(.pressable).
+struct PressableButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .contentShape(Rectangle())
+            .pressScale(configuration.isPressed, scale: scale)
+    }
+}
+
+extension ButtonStyle where Self == PressableButtonStyle {
+    static var pressable: PressableButtonStyle { PressableButtonStyle() }
+}
+
+/// PillTabs is a segmented mode switcher whose selection pill slides
+/// between options: PillTabs(selection: $mode, options: ["Ask", "Plan", "Act"]).
+struct PillTabs<Value: Hashable>: View {
+    @Binding var selection: Value
+    var options: [Value]
+    var title: (Value) -> String
+    @Namespace private var namespace
+    @Environment(\.theme) private var theme
+
+    init(selection: Binding<Value>, options: [Value], title: @escaping (Value) -> String) {
+        _selection = selection
+        self.options = options
+        self.title = title
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { tab($0) }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: Theme.radius).fill(theme.muted))
+        .animation(Motion.snappy, value: selection)
+        .fixedSize()
+    }
+
+    private func tab(_ v: Value) -> some View {
+        let on = v == selection
+        return Button { withMotion(Motion.snappy) { selection = v } } label: {
+            Text(title(v))
+                .font(.ui(.sm, .medium))
+                .foregroundStyle(on ? theme.foreground : theme.mutedForeground)
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .selectionPill(on, in: namespace)
+        }
+        .buttonStyle(.pressable)
+    }
+}
+
+extension PillTabs where Value == String {
+    init(selection: Binding<String>, options: [String]) {
+        self.init(selection: selection, options: options, title: { $0 })
+    }
+}
+
+/// ActivityStatus is the lifecycle of a step, tool call or upload.
+enum ActivityStatus: Hashable {
+    case pending, running, success, error
+
+    var systemImage: String {
+        switch self {
+        case .pending: "circle.dashed"
+        case .running: "circle.dotted.circle"
+        case .success: "checkmark.circle.fill"
+        case .error: "xmark.circle.fill"
+        }
+    }
+}
+
+/// StatusIcon swaps status symbols with a replace effect, pulses (or
+/// spins, with spinner) while running, bounces once on success and
+/// tweens its color.
+///
+///	StatusIcon(call.status)
+///	StatusIcon(.running, spinner: true)
+struct StatusIcon: View {
+    var status: ActivityStatus
+    var size: CGFloat
+    var spinner: Bool
+    @State private var successes = 0
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    init(_ status: ActivityStatus, size: CGFloat = 13, spinner: Bool = false) {
+        self.status = status
+        self.size = size
+        self.spinner = spinner
+    }
+
+    var body: some View {
+        ZStack {
+            if spinner && status == .running {
+                Spinner(size: size + 1).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                symbol.transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .frame(width: size + 3, height: size + 3)
+        .foregroundStyle(color)
+        .animation(Motion.tween, value: status)
+        .onChange(of: status) { _, s in
+            if s == .success && !reduceMotion { successes += 1 }
+        }
+        .accessibilityLabel(Text(String(describing: status)))
+    }
+
+    private var symbol: some View {
+        Image(systemName: status.systemImage)
+            .font(.system(size: size, weight: .medium))
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.pulse, options: .repeating, isActive: status == .running && !reduceMotion)
+            .symbolEffect(.bounce, options: .speed(1.2), value: successes)
+    }
+
+    private var color: Color {
+        switch status {
+        case .pending, .running: theme.mutedForeground
+        case .success: theme.success
+        case .error: theme.destructive
+        }
+    }
+}
+
+/// CopyGlyph is the copy icon that morphs into a green check, with one
+/// bounce, while copied is true.
+struct CopyGlyph: View {
+    var copied: Bool
+    var size: CGFloat = 11
+    @State private var bounces = 0
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+            .font(.system(size: size, weight: .medium))
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+            .symbolEffect(.bounce, value: bounces)
+            .foregroundStyle(copied ? AnyShapeStyle(theme.success) : AnyShapeStyle(.foreground))
+            .animation(Motion.snappy, value: copied)
+            .onChange(of: copied) { _, c in
+                if c && !reduceMotion { bounces += 1 }
+            }
+    }
+}
+
+/// CopyButton copies text to the pasteboard and shows a check for 1.6s.
+struct CopyButton: View {
+    var text: String
+    var variant: ButtonVariant = .ghost
+    var size: ButtonSize = .iconXs
+    @State private var copied = false
+
+    var body: some View {
+        Button(action: copy) { CopyGlyph(copied: copied) }
+            .buttonStyle(.shadcn(variant, size: size))
+            .help(copied ? "Copied" : "Copy")
+    }
+
+    private func copy() {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copied = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            copied = false
+        }
+    }
+}
+
 // MARK: - Button
 
 enum ButtonVariant { case `default`, secondary, outline, ghost, destructive, link }
@@ -235,6 +745,7 @@ private struct ShadcnButtonBody: View {
     let size: ButtonSize
     @Environment(\.theme) private var theme
     @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.isFocused) private var isFocused
     @State private var hovering = false
 
     var body: some View {
@@ -249,10 +760,12 @@ private struct ShadcnButtonBody: View {
             .background(shape.fill(fill))
             .overlay(shape.strokeBorder(stroke, lineWidth: 1))
             .contentShape(shape)
-            .offset(y: isPressed ? 1 : 0)
+            .animation(Motion.hover, value: hovering)
+            .animation(Motion.tween, value: isEnabled)
+            .focusRing(isFocused && variant != .link, radius: size.radius)
+            .pressScale(isPressed && isEnabled)
             .opacity(isEnabled ? 1 : 0.5)
             .onHover { hovering = $0 }
-            .animation(.easeOut(duration: 0.12), value: hovering)
     }
 
     private var foreground: Color {
@@ -313,9 +826,12 @@ struct Badge: View {
         .padding(.horizontal, 8)
         .frame(height: 20)
         .foregroundStyle(foreground)
+        .contentTransition(.interpolate)
         .background(Capsule().fill(fill))
         .overlay(Capsule().strokeBorder(variant == .outline ? theme.border : .clear, lineWidth: 1))
         .fixedSize()
+        .animation(Motion.tween, value: variant)
+        .animation(Motion.snappy, value: text)
     }
 
     private var foreground: Color {
@@ -372,7 +888,7 @@ struct Chevron: View {
         Image(systemName: "chevron.right")
             .font(.system(size: size, weight: .semibold))
             .rotationEffect(.degrees(isOpen ? 90 : 0))
-            .animation(.easeInOut(duration: 0.2), value: isOpen)
+            .animation(Motion.smooth, value: isOpen)
     }
 }
 
@@ -390,7 +906,7 @@ struct OpenState: DynamicProperty {
     var isOpen: Bool { external?.wrappedValue ?? local }
 
     func toggle() {
-        withAnimation(.easeInOut(duration: 0.2)) {
+        withMotion(Motion.smooth) {
             if let external { external.wrappedValue.toggle() } else { local.toggle() }
         }
     }
@@ -413,7 +929,7 @@ struct Collapsible<Label: View, Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: state.toggle) {
                 HStack(spacing: 6) {
                     label
@@ -421,12 +937,11 @@ struct Collapsible<Label: View, Content: View>: View {
                 }
                 .foregroundStyle(hovering ? theme.foreground : theme.mutedForeground)
                 .contentShape(Rectangle())
+                .animation(Motion.hover, value: hovering)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable)
             .onHover { hovering = $0 }
-            if state.isOpen {
-                content.transition(.opacity.combined(with: .move(edge: .top)))
-            }
+            HeightCollapse(isOpen: state.isOpen) { content.padding(.top, 8) }
         }
     }
 }
@@ -490,7 +1005,8 @@ struct TraceLine<Content: View>: View {
             .opacity(status == .pending ? 0.6 : 1)
             .environment(\.traceStatus, status)
             .preference(key: TraceStatusKey.self, value: status)
-            .animation(.easeOut(duration: 0.15), value: highlighted)
+            .animation(Motion.hover, value: highlighted)
+            .animation(Motion.tween, value: status)
     }
 
     private var color: Color {
@@ -604,16 +1120,14 @@ struct TraceCollapsible<Trigger: View, Content: View>: View {
                 .overlayPreferenceValue(TraceStatusKey.self, alignment: .trailing) { status in
                     TraceIcon { Chevron(isOpen: state.isOpen, size: 10) }
                         .foregroundStyle(chevronColor(status))
+                        .animation(Motion.hover, value: hovering)
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.pressable)
             .onHover { hovering = $0 }
             .environment(\.traceHighlighted, hovering)
-            if state.isOpen {
-                TraceCollapsibleContent { content }
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+            HeightCollapse(isOpen: state.isOpen) { TraceCollapsibleContent { content } }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -677,27 +1191,42 @@ struct ShimmerModifier: ViewModifier {
     var duration: Double
     @Environment(\.colorScheme) private var scheme
     @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    // The overlay fades in and out rather than swapping branches, so the
+    // text keeps its identity when a step stops running.
     func body(content: Content) -> some View {
-        if active {
-            content.overlay {
-                TimelineView(.animation) { tl in
-                    let t = tl.date.timeIntervalSinceReferenceDate
-                    let phase = t.truncatingRemainder(dividingBy: duration) / duration
-                    GeometryReader { g in
-                        let band = max(48, g.size.width * 0.4)
-                        LinearGradient(colors: [.clear, highlight, .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                            .frame(width: band)
-                            .offset(x: -band + (g.size.width + band) * phase)
-                    }
+        content
+            .overlay {
+                if active {
+                    sweep.mask(content).allowsHitTesting(false).transition(.opacity)
                 }
-                .mask(content)
-                .allowsHitTesting(false)
             }
-        } else {
-            content
+            .animation(.easeOut(duration: Motion.slow), value: active)
+    }
+
+    // With Reduce Motion the highlight breathes in place instead of sweeping.
+    private var sweep: some View {
+        TimelineView(.animation) { tl in
+            let t = tl.date.timeIntervalSinceReferenceDate
+            let phase = t.truncatingRemainder(dividingBy: duration) / duration
+            if reduceMotion {
+                highlight.opacity(0.35 * (1 - cos(phase * 2 * .pi)) / 2)
+            } else {
+                GeometryReader { g in
+                    let band = max(48, g.size.width * 0.4)
+                    LinearGradient(colors: [.clear, highlight, .clear],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(width: band)
+                        .offset(x: -band + (g.size.width + band) * easeInOut(phase))
+                }
+            }
         }
+    }
+
+    // easeInOut eases the sweep so it glides rather than ticks across.
+    private func easeInOut(_ x: Double) -> Double {
+        x < 0.5 ? 2 * x * x : 1 - pow(-2 * x + 2, 2) / 2
     }
 
     // highlight sweeps toward the foreground: lighter on dark, darker on
@@ -709,13 +1238,16 @@ struct ShimmerModifier: ViewModifier {
 
 // MARK: - Spinner
 
-/// Spinner is lucide's loader-2: a three-quarter arc turning once a second.
+/// Spinner is lucide's loader-2: a three-quarter arc turning once a second
+/// (every two seconds with Reduce Motion).
 struct Spinner: View {
     var size: CGFloat = 16
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         TimelineView(.animation) { tl in
-            let t = tl.date.timeIntervalSinceReferenceDate
+            let period = reduceMotion ? 2.0 : 1.0
+            let t = tl.date.timeIntervalSinceReferenceDate / period
             Circle()
                 .trim(from: 0, to: 0.75)
                 .stroke(style: StrokeStyle(lineWidth: max(1.25, size / 12), lineCap: .round))
@@ -846,7 +1378,7 @@ struct HoverCardModifier<Card: View>: ViewModifier {
     func body(content: Content) -> some View {
         let shown = pinned || hovering
         content
-            .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hovering = h } }
+            .onHover { h in withMotion(Motion.hover) { hovering = h } }
             .overlay(alignment: edge == .bottom ? .bottomLeading : .topLeading) {
                 // A zero-height anchor on the trigger's edge; the card hangs off it.
                 Color.clear
@@ -856,7 +1388,9 @@ struct HoverCardModifier<Card: View>: ViewModifier {
                             HoverCardContent(width: width) { card }
                                 .padding(edge == .bottom ? .top : .bottom, 6)
                                 .fixedSize()
-                                .transition(.opacity.combined(with: .offset(y: edge == .bottom ? -4 : 4)))
+                                .transition(.opacity
+                                    .combined(with: .offset(y: edge == .bottom ? -4 : 4))
+                                    .combined(with: .scale(scale: 0.98, anchor: edge == .bottom ? .top : .bottom)))
                         }
                     }
             }
@@ -1043,20 +1577,12 @@ struct AttachmentChip: View {
     private var busy: Bool { state == .uploading || state == .processing }
     private var failed: Bool { state == .error }
 
+    // State changes swap the spinner and icon, tween the colors and
+    // roll the detail; finishing an upload bounces the icon once.
     var body: some View {
         HStack(spacing: compact ? 8 : 10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: Theme.radius)
-                    .fill(failed ? theme.destructive.opacity(0.1) : theme.muted)
-                if busy {
-                    Spinner(size: 15)
-                } else {
-                    Image(systemName: failed ? "exclamationmark.triangle" : systemImage)
-                        .font(.system(size: 13))
-                }
-            }
-            .foregroundStyle(failed ? theme.destructive : theme.foreground)
-            .frame(width: compact ? 32 : 40, height: compact ? 32 : 40)
+            AttachmentMedia(systemImage: systemImage, state: state)
+                .frame(width: compact ? 32 : 40, height: compact ? 32 : 40)
             VStack(alignment: .leading, spacing: 2) {
                 Text(name)
                     .font(.ui(compact ? .xs : .sm, .medium))
@@ -1068,6 +1594,8 @@ struct AttachmentChip: View {
                         .font(.ui(.xs))
                         .foregroundStyle(failed ? theme.destructive.opacity(0.8) : theme.mutedForeground)
                         .lineLimit(1)
+                        .contentTransition(.numericText())
+                        .animation(Motion.snappy, value: detail)
                 }
             }
             if let onRemove {
@@ -1085,6 +1613,42 @@ struct AttachmentChip: View {
                   color: failed ? theme.destructive.opacity(0.3) : theme.border,
                   dashed: state == .idle)
         .fixedSize(horizontal: false, vertical: true)
+        .animation(Motion.tween, value: state)
+    }
+}
+
+/// AttachmentMedia is the chip's media square: a spinner while busy,
+/// otherwise the file icon (or a warning when failed).
+struct AttachmentMedia: View {
+    var systemImage: String
+    var state: AttachmentState
+    @State private var finished = 0
+    @Environment(\.theme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var busy: Bool { state == .uploading || state == .processing }
+    private var failed: Bool { state == .error }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: Theme.radius)
+                .fill(failed ? theme.destructive.opacity(0.1) : theme.muted)
+            if busy {
+                Spinner(size: 15).transition(Motion.swap(reduceMotion: reduceMotion))
+            } else {
+                Image(systemName: failed ? "exclamationmark.triangle" : systemImage)
+                    .font(.system(size: 13))
+                    .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace))
+                    .symbolEffect(.bounce, value: finished)
+                    .transition(Motion.swap(reduceMotion: reduceMotion))
+            }
+        }
+        .foregroundStyle(failed ? theme.destructive : theme.foreground)
+        .animation(Motion.tween, value: state)
+        .onChange(of: state) { old, new in
+            let wasBusy = old == .uploading || old == .processing
+            if wasBusy && new == .done && !reduceMotion { finished += 1 }
+        }
     }
 }
 
@@ -1349,7 +1913,6 @@ struct CodeBlock: View {
     var wrap: Bool
     private let lines: [[CodeToken]]
     @Environment(\.theme) private var theme
-    @State private var copied = false
     @State private var hovering = false
 
     init(_ code: String, language: CodeLanguage = .plain, title: String? = nil,
@@ -1389,7 +1952,7 @@ struct CodeBlock: View {
                     .opacity(hovering ? 1 : 0)
             }
         }
-        .onHover { h in withAnimation(.easeOut(duration: 0.15)) { hovering = h } }
+        .onHover { h in withMotion(Motion.hover) { hovering = h } }
     }
 
     private func header(_ title: String) -> some View {
@@ -1413,24 +1976,8 @@ struct CodeBlock: View {
     }
 
     private var copyButton: some View {
-        Button(action: copy) {
-            Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 11, weight: .medium))
-                .contentTransition(.symbolEffect(.replace))
-        }
-        .buttonStyle(.shadcn(title == nil ? .outline : .ghost, size: .iconXs))
-        .foregroundStyle(theme.mutedForeground)
-        .help(copied ? "Copied" : "Copy")
-    }
-
-    private func copy() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(code, forType: .string)
-        withAnimation { copied = true }
-        Task {
-            try? await Task.sleep(for: .seconds(2))
-            withAnimation { copied = false }
-        }
+        CopyButton(text: code, variant: title == nil ? .outline : .ghost)
+            .foregroundStyle(theme.mutedForeground)
     }
 
     @ViewBuilder private var codeBody: some View {
@@ -1642,5 +2189,235 @@ private struct PrimitivesGallery: View {
 
 #Preview("Primitives") {
     PrimitivesGallery()
+        .previewSurface(height: 520)
+}
+
+// MARK: - Motion preview
+
+/// MotionDemo advances a step every period seconds from when it appears,
+/// so frame captures land on known states and transitions.
+private struct MotionDemo: View {
+    static let period = 1.2
+    @State private var start = Date.now
+
+    var body: some View {
+        TimelineView(.periodic(from: start, by: Self.period)) { tl in
+            MotionBoard(step: max(0, Int((tl.date.timeIntervalSince(start) / Self.period).rounded())))
+        }
+    }
+}
+
+private struct MotionBoard: View {
+    var step: Int
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 24) {
+            VStack(alignment: .leading, spacing: 16) {
+                MotionSection("Press · hover · focus") { MotionInteractions(step: step) }
+                MotionSection("Selection") {
+                    PillTabs(selection: .constant(["Ask", "Plan", "Act"][step % 3]),
+                             options: ["Ask", "Plan", "Act"])
+                }
+                MotionSection("Status") { MotionStatusRow(step: step) }
+                MotionSection("Numbers") { MotionNumbers(step: step) }
+                MotionSection("Copy · badge · attachment") { MotionStates(step: step) }
+            }
+            .frame(width: 288, alignment: .leading)
+            VStack(alignment: .leading, spacing: 16) {
+                MotionSection("Expand") { MotionExpand(step: step) }
+                MotionSection("Staggered insert") { MotionStagger(visible: step % 4 != 3) }
+                Spacer(minLength: 0)
+                MotionToastSlot(shown: step % 4 == 1 || step % 4 == 2)
+            }
+            .frame(width: 288, alignment: .leading)
+        }
+    }
+}
+
+private struct MotionSection<Content: View>: View {
+    var title: String
+    let content: Content
+    @Environment(\.theme) private var theme
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.ui(.xs, .medium))
+                .tracking(0.4)
+                .foregroundStyle(theme.mutedForeground.opacity(0.8))
+            content
+        }
+    }
+}
+
+/// MotionKey is a button face driven by explicit flags, since offscreen
+/// renders have no pointer.
+private struct MotionKey: View {
+    var title: String
+    var pressed = false
+    var hovered = false
+    var focused = false
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 13, weight: .medium))
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .hoverHighlight(radius: Theme.radius, active: hovered || pressed)
+            .hairline(radius: Theme.radius, color: theme.input)
+            .focusRing(focused)
+            .pressScale(pressed)
+    }
+}
+
+private struct MotionInteractions: View {
+    var step: Int
+
+    var body: some View {
+        HStack(spacing: 10) {
+            MotionKey(title: "Press", pressed: step % 2 == 1)
+            MotionKey(title: "Hover", hovered: step % 2 == 1)
+            MotionKey(title: "Focus", focused: step % 2 == 1)
+        }
+    }
+}
+
+private struct MotionStatusRow: View {
+    var step: Int
+    private static let cycle: [ActivityStatus] = [.pending, .running, .success, .running, .error]
+
+    var body: some View {
+        let status = Self.cycle[step % Self.cycle.count]
+        HStack(spacing: 10) {
+            StatusIcon(status, size: 15)
+            StatusIcon(status, size: 15, spinner: true)
+            TraceLine(status: status == .running ? .running : (status == .error ? .error : nil)) {
+                TraceTitle(statusTitle(status))
+            }
+        }
+    }
+
+    private func statusTitle(_ s: ActivityStatus) -> String {
+        switch s {
+        case .pending: "Queued `go test`"
+        case .running: "Running `go test ./...`"
+        case .success: "Passed 42 tests"
+        case .error: "2 tests failed"
+        }
+    }
+}
+
+private struct MotionNumbers: View {
+    var step: Int
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let tokens = 12_480 + step * 1_337
+        let cost = 0.42 + Double(step) * 0.07
+        HStack(spacing: 12) {
+            Text("\(tokens.formatted()) tokens").numericRoll(tokens)
+            Text(cost, format: .currency(code: "USD")).numericRoll(cost)
+            HStack(spacing: 4) {
+                Text("+\(12 + step * 3)").foregroundStyle(theme.success).numericRoll(12 + step * 3)
+                Text("−\(3 + step)").foregroundStyle(theme.destructive).numericRoll(3 + step)
+            }
+        }
+        .font(.ui(.sm, .medium))
+    }
+}
+
+private struct MotionStates: View {
+    var step: Int
+    @Environment(\.theme) private var theme
+    private static let badges: [(String, BadgeVariant)] = [
+        ("queued", .secondary), ("running", .outline), ("passed", .default), ("failed", .destructive),
+    ]
+    private static let uploads: [(AttachmentState, String)] = [
+        (.uploading, "Uploading · 24%"), (.uploading, "Uploading · 61%"),
+        (.processing, "Processing"), (.done, "Go · 4.2 KB"),
+    ]
+
+    var body: some View {
+        let badge = Self.badges[step % Self.badges.count]
+        let upload = Self.uploads[step % Self.uploads.count]
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                CopyGlyph(copied: step % 3 == 1)
+                    .foregroundStyle(theme.mutedForeground)
+                    .frame(width: 24, height: 24)
+                    .hairline(radius: Theme.radiusMD, color: theme.input)
+                Badge(badge.0, variant: badge.1)
+            }
+            AttachmentChip("pool_test.go", detail: upload.1, state: upload.0, compact: true)
+        }
+    }
+}
+
+private struct MotionExpand: View {
+    var step: Int
+    @State private var open = false
+
+    var body: some View {
+        TraceCollapsible(isOpen: $open) {
+            TraceLine("Ran `go test ./internal/pool`", systemImage: "terminal", description: "1.2s")
+        } content: {
+            CodeBlock("$ go test ./internal/pool\nok   internal/pool  1.204s",
+                      language: .shell, size: .sm)
+        }
+        .onChange(of: step, initial: true) { open = step % 2 == 1 }
+    }
+}
+
+private struct MotionStagger: View {
+    var visible: Bool
+    private static let rows = [
+        ("Searched for `p.free`", "magnifyingglass"),
+        ("Read internal/pool/pool.go", "doc.text"),
+        ("Edited internal/pool/pool.go", "pencil"),
+        ("Ran `go vet ./...`", "terminal"),
+    ]
+
+    var body: some View {
+        Trace {
+            ForEach(Self.rows.indices, id: \.self) { i in
+                TraceLine(Self.rows[i].0, systemImage: Self.rows[i].1)
+                    .staggeredAppear(index: i, isVisible: visible)
+            }
+        }
+    }
+}
+
+private struct MotionToastSlot: View {
+    var shown: Bool
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        ZStack(alignment: .bottomLeading) {
+            Color.clear.frame(height: 52)
+            if shown {
+                HStack(spacing: 8) {
+                    StatusIcon(.success, size: 14)
+                    Text("Committed `a1b2c3d` to main").font(.ui(.sm, .medium))
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 40)
+                .background(RoundedRectangle(cornerRadius: Theme.radius).fill(theme.popover))
+                .hairline(radius: Theme.radius, color: theme.foreground.opacity(0.1))
+                .shadow(color: .black.opacity(theme.isDark ? 0.4 : 0.1), radius: 8, y: 4)
+                .toastTransition()
+            }
+        }
+        .animation(Motion.gentle, value: shown)
+    }
+}
+
+#Preview("Motion") {
+    MotionDemo()
         .previewSurface(height: 520)
 }
