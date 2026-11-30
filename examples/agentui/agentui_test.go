@@ -22,23 +22,48 @@ import (
 func init() { runtime.LockOSThread() }
 
 // primitives is compiled as a dependency of every element file. Its own
-// #Preview is skipped.
+// previews, and those of any other dependency, are skipped.
 const primitives = "Primitives.swift"
 
 type elementSpec struct {
 	file string
 	want []string
+	// deps are compiled after Primitives.swift. Most elements need none.
+	deps []string
+	// width and height, when set, fix the expected render size in
+	// points instead of the 640-wide preview surface.
+	width, height float64
+}
+
+// agentAppDeps are the element files AgentApp.swift composes.
+var agentAppDeps = []string{
+	"AppChrome.swift", "Composer.swift", "RunControl.swift", "Permissions.swift",
+	"DiffReview.swift", "LiveTerminal.swift", "FileTree.swift", "Transcript.swift",
+	"Reasoning.swift", "Plan.swift", "Subagent.swift", "Terminal.swift", "Queue.swift",
 }
 
 var elementSpecs = []elementSpec{
-	{"ChainofThought.swift", []string{
+	{file: "AgentApp.swift", want: []string{
+		"Agent App",
+		"Agent App · Light",
+		"Agent App · Review",
+	}, deps: agentAppDeps, width: 1280, height: 800},
+	{file: "AppChrome.swift", want: []string{
+		"Session Sidebar",
+		"Session Sidebar · Collapsed",
+		"Session Sidebar · Search",
+		"Status Bar",
+		"Notification Toasts",
+		"Notification Toasts · Expanded",
+	}},
+	{file: "ChainofThought.swift", want: []string{
 		"Chain of Thought",
 		"Chain of Thought · Researching",
 		"Chain of Thought · Steps",
 		"Chain of Thought · Error",
 		"Chain of Thought · Collapsed",
 	}},
-	{"Chat.swift", []string{
+	{file: "Chat.swift", want: []string{
 		"Chat",
 		"Chat · Streaming",
 		"Chat · Thread",
@@ -46,13 +71,13 @@ var elementSpecs = []elementSpec{
 		"Chat · First reply",
 		"Chat · Scrolled up",
 	}},
-	{"Checkpoint.swift", []string{
+	{file: "Checkpoint.swift", want: []string{
 		"Checkpoint",
 		"Checkpoint · Several",
 		"Checkpoint · Restored",
 		"Checkpoint · Markers",
 	}},
-	{"Confirmation.swift", []string{
+	{file: "Confirmation.swift", want: []string{
 		"Confirmation",
 		"Confirmation · Description",
 		"Confirmation · Running",
@@ -60,55 +85,84 @@ var elementSpecs = []elementSpec{
 		"Confirmation · Denied",
 		"Confirmation · Queue",
 	}},
-	{"Context.swift", []string{
+	{file: "Composer.swift", want: []string{
+		"Composer",
+		"Composer · Mentions",
+		"Composer · Slash Commands",
+		"Composer · Attachments",
+		"Composer · Running",
+	}},
+	{file: "Context.swift", want: []string{
 		"Context",
 		"Context · Closed",
 		"Context · Near Limit",
 		"Context · Streaming",
 		"Context · In Prompt Input",
 	}},
-	{"FileTree.swift", []string{
+	{file: "DiffReview.swift", want: []string{
+		"Diff Review",
+		"Diff Review · Hunk accepted",
+		"Diff Review · Split view",
+		"Diff Review · Large change set",
+		"Diff Review · Empty",
+	}},
+	{file: "FileTree.swift", want: []string{
 		"File Tree",
 		"File Tree · Changes",
 	}},
-	{"InlineCitation.swift", []string{
+	{file: "InlineCitation.swift", want: []string{
 		"Inline Citation",
 		"Inline Citation · Hover card",
 		"Inline Citation · In a message",
 	}},
-	{"Message.swift", []string{
+	{file: "LiveTerminal.swift", want: []string{
+		"LiveTerminal",
+		"LiveTerminal · Streaming",
+		"LiveTerminal · Exited",
+		"LiveTerminal · Tabs",
+		"LiveTerminal · Interrupted",
+	}},
+	{file: "Message.swift", want: []string{
 		"Message",
 		"Message · Feedback",
 		"Message · Streaming",
 		"Message · Avatar and header",
 	}},
-	{"ModelSelector.swift", []string{
+	{file: "ModelSelector.swift", want: []string{
 		"Model Selector",
 		"Model Selector · Model Menu",
 		"Model Selector · Effort Menu",
 		"Model Selector · Ghost Triggers",
 	}},
-	{"Plan.swift", []string{
+	{file: "Permissions.swift", want: []string{
+		"Permissions",
+		"Permissions · Command approval",
+		"Permissions · Edit approval",
+		"Permissions · Deny with feedback",
+		"Permissions · Rules",
+		"Permissions · Interactive",
+	}},
+	{file: "Plan.swift", want: []string{
 		"Plan",
 		"Plan · Streaming",
 		"Plan · Details",
 		"Plan · Approval",
 		"Plan · Collapsed",
 	}},
-	{"PromptInput.swift", []string{
+	{file: "PromptInput.swift", want: []string{
 		"Prompt Input",
 		"Prompt Input · Attachments",
 		"Prompt Input · Streaming",
 		"Prompt Input · Model Menu",
 		"Prompt Input · Submit States",
 	}},
-	{"Queue.swift", []string{
+	{file: "Queue.swift", want: []string{
 		"Queue",
 		"Queue · In progress",
 		"Queue · Descriptions",
 		"Queue · Stopped",
 	}},
-	{"Reasoning.swift", []string{
+	{file: "Reasoning.swift", want: []string{
 		"Reasoning",
 		"Reasoning · Streaming",
 		"Reasoning · Open",
@@ -116,48 +170,55 @@ var elementSpecs = []elementSpec{
 		"Reasoning · Multiple Parts",
 		"Reasoning · Waiting",
 	}},
-	{"Sources.swift", []string{
+	{file: "RunControl.swift", want: []string{
+		"Run Control",
+		"Run Control · Interrupted",
+		"Run Control · Rate Limited",
+		"Run Control · Compacting",
+		"Run Control · Error Retry",
+	}},
+	{file: "Sources.swift", want: []string{
 		"Sources",
 		"Sources · Collapsed",
 		"Sources · Hostname fallback",
 		"Sources · Streaming",
 	}},
-	{"StackTrace.swift", []string{
+	{file: "StackTrace.swift", want: []string{
 		"Stack Trace",
 		"Stack Trace · Running",
 		"Stack Trace · Frame Links",
 		"Stack Trace · Usage",
 	}},
-	{"Subagent.swift", []string{
+	{file: "Subagent.swift", want: []string{
 		"Subagent",
 		"Subagent · Running",
 		"Subagent · Details",
 		"Subagent · Error",
 		"Subagent · Collapsed",
 	}},
-	{"Suggestion.swift", []string{
+	{file: "Suggestion.swift", want: []string{
 		"Suggestion",
 		"Suggestion · Sent",
 		"Suggestion · Scrolled",
 		"Suggestion · Research agent",
 	}},
-	{"Task.swift", []string{
+	{file: "Task.swift", want: []string{
 		"Task",
 		"Task · Running",
 		"Task · Error",
 		"Task · Several",
 	}},
-	{"Terminal.swift", []string{
+	{file: "Terminal.swift", want: []string{
 		"Terminal",
 		"Terminal · Running",
 		"Terminal · Exit Code",
 	}},
-	{"TestResults.swift", []string{
+	{file: "TestResults.swift", want: []string{
 		"Test Results",
 		"Test Results · Running",
 		"Test Results · Suites",
 	}},
-	{"Tool.swift", []string{
+	{file: "Tool.swift", want: []string{
 		"Tool",
 		"Tool · Streaming",
 		"Tool · States",
@@ -165,6 +226,13 @@ var elementSpecs = []elementSpec{
 		"Tool · State Table",
 		"Tool · Approval",
 		"Tool · Sheet",
+	}},
+	{file: "Transcript.swift", want: []string{
+		"Transcript",
+		"Transcript · Search",
+		"Transcript · Jump to latest",
+		"Transcript · Collapsed history",
+		"Transcript · Streaming",
 	}},
 }
 
@@ -224,7 +292,7 @@ func renderAll(cacheDir, outDir string) []fileResult {
 		res := fileResult{file: spec.file}
 		bundle, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
 			CacheDir: cacheDir,
-			DepFiles: []string{primitives},
+			DepFiles: append([]string{primitives}, spec.deps...),
 		}, spec.file)
 		if err != nil {
 			res.compileErr = err
@@ -279,19 +347,25 @@ func TestElements(t *testing.T) {
 				t.Errorf("previews = %q, want %q", got, spec.want)
 			}
 			for _, p := range res.previews {
-				checkPreview(t, p)
+				checkPreview(t, spec, p)
 			}
 		})
 	}
 }
 
-func checkPreview(t *testing.T, p renderedPreview) {
+func checkPreview(t *testing.T, spec elementSpec, p renderedPreview) {
 	t.Helper()
 	if p.err != nil {
 		t.Errorf("%q: render: %v", p.name, p.err)
 		return
 	}
-	if w, h := p.result.Width, p.result.Height; w != wantWidth || h < minHeight || h > maxHeight {
+	w, h := p.result.Width, p.result.Height
+	switch {
+	case spec.width > 0:
+		if w != spec.width || h != spec.height {
+			t.Errorf("%q: size %gx%g, want %gx%g", p.name, w, h, spec.width, spec.height)
+		}
+	case w != wantWidth || h < minHeight || h > maxHeight:
 		t.Errorf("%q: size %gx%g, want %d wide and %d to %d tall", p.name, w, h, wantWidth, minHeight, maxHeight)
 	}
 	st, err := scanPNG(p.pngPath)

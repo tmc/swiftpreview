@@ -11,6 +11,12 @@ buttons, badges, Trace, CodeBlock, shimmer, message bubbles) as a dependency:
 `go test .` compiles every file, renders every preview, and fails on blank or
 placeholder renders.
 
+State changes animate through the `Motion` springs and transitions in
+`Primitives.swift`. Under Reduce Motion, insertions and swaps fall back to
+opacity and springs to a short ease.
+
+## AI Elements
+
 - Chain of Thought: [ChainofThought.swift](ChainofThought.swift), https://ui.shadcn.com/docs/ai-elements/base/chain-of-thought
 - Chat: [Chat.swift](Chat.swift), https://ui.shadcn.com/docs/ai-elements/base/chat
 - Checkpoint: [Checkpoint.swift](Checkpoint.swift), https://ui.shadcn.com/docs/ai-elements/base/checkpoint
@@ -32,3 +38,24 @@ placeholder renders.
 - Terminal: [Terminal.swift](Terminal.swift), https://ui.shadcn.com/docs/ai-elements/base/terminal
 - Test Results: [TestResults.swift](TestResults.swift), https://ui.shadcn.com/docs/ai-elements/base/test-results
 - Tool: [Tool.swift](Tool.swift), https://ui.shadcn.com/docs/ai-elements/base/tool
+
+## Coding agent app
+
+Components for a native coding-agent window. Each compiles on its own with
+`Primitives.swift`, except `AgentApp.swift`, which composes the others:
+
+	swiftpreview render -width 1280 -height 800 -at 12s -dep Primitives.swift \
+		-dep AppChrome.swift -dep Composer.swift -dep RunControl.swift \
+		-dep Permissions.swift -dep DiffReview.swift -dep LiveTerminal.swift \
+		-dep FileTree.swift -dep Transcript.swift -dep Reasoning.swift \
+		-dep Plan.swift -dep Subagent.swift -dep Terminal.swift -dep Queue.swift \
+		AgentApp.swift
+
+- Agent App: [AgentApp.swift](AgentApp.swift), the whole 1280 x 800 window playing a scripted session
+- App Chrome: [AppChrome.swift](AppChrome.swift), session sidebar, status bar, notification toasts
+- Composer: [Composer.swift](Composer.swift), prompt field with @ mentions, slash commands, attachments, queueing
+- Diff Review: [DiffReview.swift](DiffReview.swift), changed files with per-hunk accept and reject
+- Live Terminal: [LiveTerminal.swift](LiveTerminal.swift), interactive terminal pane with tabs and exit status
+- Permissions: [Permissions.swift](Permissions.swift), permission modes, approval prompts, allow/ask/deny rules
+- Run Control: [RunControl.swift](RunControl.swift), working bar, interrupt and steer, error recovery cards
+- Transcript: [Transcript.swift](Transcript.swift), long session transcript with find, folding, jump to latest
