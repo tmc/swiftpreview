@@ -5,9 +5,12 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/tmc/swiftui/preview"
 )
 
 func TestOverrideTaggedFilename(t *testing.T) {
@@ -40,7 +43,7 @@ func TestOverrideTaggedFilename(t *testing.T) {
 				AccessibilityMode: true,
 			},
 			ext:  ".png",
-			want: "name-dark-600x400-ax.png",
+			want: "name-600x400-ax.png",
 			wantTags: []string{
 				"color_scheme=dark",
 				"size=600x400",
@@ -48,7 +51,7 @@ func TestOverrideTaggedFilename(t *testing.T) {
 			},
 		},
 		{
-			name:    "light fit srgb 3x",
+			name:    "light fit srgb 3x omits fit and scheme noise",
 			index:   2,
 			preview: "Badge",
 			overrides: renderOverrides{
@@ -59,7 +62,7 @@ func TestOverrideTaggedFilename(t *testing.T) {
 				ColorSpace:    "srgb",
 			},
 			ext:  "pdf",
-			want: "02-badge-light-fit-3x-srgb.pdf",
+			want: "02-badge-3x-srgb.pdf",
 			wantTags: []string{
 				"color_scheme=light",
 				"fit=true",
@@ -125,5 +128,45 @@ func TestInlineImageProtocols(t *testing.T) {
 	}
 	if !strings.HasPrefix(kittyBuf.String(), "\x1b_Ga=T,f=100,m=0;"+wantB64+"\x1b\\") {
 		t.Errorf("unexpected Kitty sequence: %q", kittyBuf.String())
+	}
+}
+
+func TestRenderSchemeAndSizeResolution(t *testing.T) {
+	name, _, dark := resolveRenderScheme("auto", "light")
+	if name != "light" || dark {
+		t.Errorf("resolveRenderScheme(auto, light) = (%q, dark=%v), want (light, false)", name, dark)
+	}
+	name, _, dark = resolveRenderScheme("auto", "")
+	if name != "dark" || !dark {
+		t.Errorf("resolveRenderScheme(auto, '') = (%q, dark=%v), want (dark, true)", name, dark)
+	}
+	name, _, dark = resolveRenderScheme("light", "dark")
+	if name != "light" || dark {
+		t.Errorf("resolveRenderScheme(light, dark) = (%q, dark=%v), want (light, false)", name, dark)
+	}
+
+	// Default when neither -width nor -height nor -fit given: defaults to fit.
+	w, h, fit := resolveRenderSize(&preview.Entry{}, 640, 480, false, false, false, false)
+	if !fit || w != 0 || h != 0 {
+		t.Errorf("default size = (%g, %g, fit=%v), want (0, 0, true)", w, h, fit)
+	}
+
+	// Fixed layout trait honored when no explicit CLI size given.
+	w, h, fit = resolveRenderSize(&preview.Entry{Layout: "fixed", FixedWidth: 320, FixedHeight: 200}, 640, 480, false, false, false, false)
+	if fit || w != 320 || h != 200 {
+		t.Errorf("fixed layout size = (%g, %g, fit=%v), want (320, 200, false)", w, h, fit)
+	}
+
+	// Explicit -width/-height overrides trait.
+	w, h, fit = resolveRenderSize(&preview.Entry{Layout: "sizeThatFits"}, 800, 600, true, true, false, false)
+	if fit || w != 800 || h != 600 {
+		t.Errorf("explicit size = (%g, %g, fit=%v), want (800, 600, false)", w, h, fit)
+	}
+}
+
+func TestRenderFormatWorkerCrash(t *testing.T) {
+	got := formatWorkerCrash(errors.New("signal: trace/BPT trap"), "noise\nSwiftUI/TableViewListCore_Mac2.swift:5556: Fatal error: Unexpectedly found nil\n0x1234")
+	if !strings.Contains(got, "Fatal error: Unexpectedly found nil") {
+		t.Errorf("formatWorkerCrash = %q, want fatal error line", got)
 	}
 }

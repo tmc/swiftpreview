@@ -46,13 +46,23 @@ type workerRequest struct {
 	IncludeViewHierarchy     bool           `json:"include_view_hierarchy,omitempty"`
 	AccessibilityMode        bool           `json:"accessibility_mode,omitempty"`
 	ProfileGraph             bool           `json:"profile_graph,omitempty"`
+	CaptureMode              string         `json:"capture_mode,omitempty"`
+	IncludeWindowChrome      bool           `json:"include_window_chrome,omitempty"`
+	SettleMS                 int64          `json:"settle_ms,omitempty"`
+	DisableAnimations        bool           `json:"disable_animations,omitempty"`
+	InactiveWindow           bool           `json:"inactive_window,omitempty"`
 }
 
 type workerFrameResult struct {
 	OffsetMS           int64                  `json:"offset_ms,omitempty"`
+	RequestedOffsetMS  int64                  `json:"requested_offset_ms,omitempty"`
+	ActualOffsetMS     int64                  `json:"actual_offset_ms,omitempty"`
+	Settled            bool                   `json:"settled,omitempty"`
 	PNGPath            string                 `json:"png_path"`
 	Width              float64                `json:"width"`
 	Height             float64                `json:"height"`
+	FittingWidth       float64                `json:"fitting_width,omitempty"`
+	FittingHeight      float64                `json:"fitting_height,omitempty"`
 	PixelWidth         int                    `json:"pixel_width,omitempty"`
 	PixelHeight        int                    `json:"pixel_height,omitempty"`
 	ColorSpace         string                 `json:"color_space,omitempty"`
@@ -65,11 +75,15 @@ type workerFrameResult struct {
 type workerResponse struct {
 	OK                 bool                    `json:"ok"`
 	Error              string                  `json:"error,omitempty"`
+	Scheme             string                  `json:"scheme,omitempty"`
 	Width              float64                 `json:"width,omitempty"`
 	Height             float64                 `json:"height,omitempty"`
+	FittingWidth       float64                 `json:"fitting_width,omitempty"`
+	FittingHeight      float64                 `json:"fitting_height,omitempty"`
 	PixelWidth         int                     `json:"pixel_width,omitempty"`
 	PixelHeight        int                     `json:"pixel_height,omitempty"`
 	ColorSpace         string                  `json:"color_space,omitempty"`
+	Settled            bool                    `json:"settled,omitempty"`
 	AccessibilityTree  string                  `json:"accessibility_tree,omitempty"`
 	AccessibilityNodes []ui.AccessibilityNode  `json:"accessibility_nodes,omitempty"`
 	ViewHierarchy      string                  `json:"view_hierarchy,omitempty"`
@@ -166,12 +180,7 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			}
 		}
 
-		scheme := ui.ColorSchemeDark
-		dark := true
-		if strings.EqualFold(strings.TrimSpace(req.ColorScheme), "light") {
-			scheme = ui.ColorSchemeLight
-			dark = false
-		}
+		schemeName, scheme, dark := resolveRenderScheme(req.ColorScheme, entries[req.Index].PreferredColorScheme)
 		renderer := strings.ToLower(strings.TrimSpace(req.Renderer))
 		if renderer == "" {
 			renderer = "hosting"
@@ -196,6 +205,11 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			IncludeViewHierarchy:     req.IncludeViewHierarchy,
 			AccessibilityMode:        req.AccessibilityMode,
 			ProfileGraph:             req.ProfileGraph,
+			CaptureMode:              req.CaptureMode,
+			IncludeWindowChrome:      req.IncludeWindowChrome,
+			Settle:                   time.Duration(req.SettleMS) * time.Millisecond,
+			DisableAnimations:        req.DisableAnimations,
+			InactiveWindow:           req.InactiveWindow,
 		}
 		view := entries[req.Index].View().ColorScheme(scheme)
 
@@ -208,7 +222,9 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			if err != nil {
 				return workerResponse{OK: false, Error: err.Error()}
 			}
-			return workerResponseFromRenderResult(res)
+			resp := workerResponseFromRenderResult(res)
+			resp.Scheme = schemeName
+			return resp
 
 		case "frames":
 			if req.OutPath == "" {
@@ -229,14 +245,24 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			}
 			resp := workerResponse{
 				OK:     true,
+				Scheme: schemeName,
 				Frames: make([]workerFrameResult, 0, len(fRes)),
 			}
 			for i, fr := range fRes {
+				reqMS := fr.RequestedOffset.Milliseconds()
+				if reqMS == 0 && req.FramesMS[i] != 0 {
+					reqMS = req.FramesMS[i]
+				}
 				resp.Frames = append(resp.Frames, workerFrameResult{
 					OffsetMS:           req.FramesMS[i],
+					RequestedOffsetMS:  reqMS,
+					ActualOffsetMS:     fr.ActualOffset.Milliseconds(),
+					Settled:            fr.Settled,
 					PNGPath:            framePaths[i],
 					Width:              fr.Width,
 					Height:             fr.Height,
+					FittingWidth:       fr.FittingWidth,
+					FittingHeight:      fr.FittingHeight,
 					PixelWidth:         fr.PixelWidth,
 					PixelHeight:        fr.PixelHeight,
 					ColorSpace:         fr.ColorSpace,
@@ -250,9 +276,12 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 				first := resp.Frames[0]
 				resp.Width = first.Width
 				resp.Height = first.Height
+				resp.FittingWidth = first.FittingWidth
+				resp.FittingHeight = first.FittingHeight
 				resp.PixelWidth = first.PixelWidth
 				resp.PixelHeight = first.PixelHeight
 				resp.ColorSpace = first.ColorSpace
+				resp.Settled = first.Settled
 				resp.AccessibilityTree = first.AccessibilityTree
 				resp.AccessibilityNodes = first.AccessibilityNodes
 				resp.ViewHierarchy = first.ViewHierarchy
@@ -293,6 +322,7 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			}
 			resp := workerResponse{
 				OK:     true,
+				Scheme: schemeName,
 				Frames: make([]workerFrameResult, 0, len(aRes)),
 			}
 			for i, fr := range aRes {
@@ -304,9 +334,12 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 					PNGPath:            p,
 					Width:              fr.Width,
 					Height:             fr.Height,
+					FittingWidth:       fr.FittingWidth,
+					FittingHeight:      fr.FittingHeight,
 					PixelWidth:         fr.PixelWidth,
 					PixelHeight:        fr.PixelHeight,
 					ColorSpace:         fr.ColorSpace,
+					Settled:            fr.Settled,
 					AccessibilityTree:  fr.AccessibilityTree,
 					AccessibilityNodes: fr.AccessibilityNodes,
 					ViewHierarchy:      fr.ViewHierarchy,
@@ -317,9 +350,12 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 				first := resp.Frames[0]
 				resp.Width = first.Width
 				resp.Height = first.Height
+				resp.FittingWidth = first.FittingWidth
+				resp.FittingHeight = first.FittingHeight
 				resp.PixelWidth = first.PixelWidth
 				resp.PixelHeight = first.PixelHeight
 				resp.ColorSpace = first.ColorSpace
+				resp.Settled = first.Settled
 				resp.AccessibilityTree = first.AccessibilityTree
 				resp.AccessibilityNodes = first.AccessibilityNodes
 				resp.ViewHierarchy = first.ViewHierarchy
@@ -336,7 +372,9 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 				if err != nil {
 					return workerResponse{OK: false, Error: err.Error()}
 				}
-				return workerResponseFromRenderResult(res)
+				resp := workerResponseFromRenderResult(res)
+				resp.Scheme = schemeName
+				return resp
 			}
 			w := req.Width
 			if w <= 0 {
@@ -351,6 +389,7 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			}
 			return workerResponse{
 				OK:          true,
+				Scheme:      schemeName,
 				Width:       w,
 				Height:      h,
 				PixelWidth:  int(w * scale),
@@ -369,9 +408,12 @@ func workerResponseFromRenderResult(res ui.RenderResult) workerResponse {
 		OK:                 true,
 		Width:              res.Width,
 		Height:             res.Height,
+		FittingWidth:       res.FittingWidth,
+		FittingHeight:      res.FittingHeight,
 		PixelWidth:         res.PixelWidth,
 		PixelHeight:        res.PixelHeight,
 		ColorSpace:         res.ColorSpace,
+		Settled:            res.Settled,
 		AccessibilityTree:  res.AccessibilityTree,
 		AccessibilityNodes: res.AccessibilityNodes,
 		ViewHierarchy:      res.ViewHierarchy,

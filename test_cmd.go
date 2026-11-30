@@ -129,31 +129,35 @@ func runTest(args []string) error {
 	ui.Main(func() {
 		for _, file := range files {
 			filePragmas, linePragmas, _ := parsePreviewPragmasFile(file)
+			directiveDeps, _ := parseDepDirectives([]string{file})
+			allDeps := mergeDepFiles(depFiles, directiveDeps, nil)
 
 			b, cErr := preview.CompileAndLoadWithOptions(preview.CompileOptions{
-				CacheDir: *cacheDir,
-				DepFiles: depFiles,
-				AutoSPM:  *autoSPM,
-				Jobs:     *jobs,
+				CacheDir:        *cacheDir,
+				DepFiles:        allDeps,
+				AutoSPM:         *autoSPM,
+				Jobs:            *jobs,
+				DisableHotPatch: true,
 			}, file)
 			if cErr != nil {
 				cases = append(cases, testCaseResult{
 					File:     file,
 					Preview:  filepath.Base(file),
 					Passed:   false,
-					Failures: []string{formatCompileError(cErr).Error()},
+					Failures: []string{enrichCompileError(cErr, []string{file}, allDeps).Error()},
 				})
 				continue
 			}
 
-			for idx, e := range b.Entries() {
+			for _, item := range filterEntriesForFiles(b.Entries(), []string{file}, false) {
+				e := item.Entry
 				p := mergePragmas(filePragmas, linePragmas[e.Line])
 				variants := p.Variants
 				if len(variants) == 0 {
 					variants = []string{""}
 				}
 				for _, variant := range variants {
-					tc := runSinglePreviewTestCase(file, idx, e, p, variant, outDir, *goldenDir, *updateGolden)
+					tc := runSinglePreviewTestCase(file, item.Index, e, p, variant, outDir, *goldenDir, *updateGolden)
 					cases = append(cases, tc)
 				}
 			}
@@ -228,16 +232,22 @@ func runSinglePreviewTestCase(file string, idx int, e *preview.Entry, p previewP
 	}
 
 	w, h := p.Width, p.Height
+	explicitSize := w > 0 || h > 0
 	if w <= 0 {
 		w = 640
 	}
 	if h <= 0 {
 		h = 480
 	}
-	dark := true
-	scheme := ui.ColorSchemeDark
+	_, scheme, dark := resolveRenderScheme("auto", e.PreferredColorScheme)
 	axMode := false
 	fit := false
+	if !explicitSize && e.Layout == "fixed" && e.FixedWidth > 0 && e.FixedHeight > 0 {
+		w, h = e.FixedWidth, e.FixedHeight
+	} else if !explicitSize && e.Layout == "sizeThatFits" {
+		fit = true
+		w, h = 0, 0
+	}
 
 	if variant != "" {
 		for _, tok := range strings.FieldsFunc(strings.ToLower(variant), func(r rune) bool {
