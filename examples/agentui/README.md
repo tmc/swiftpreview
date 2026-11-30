@@ -58,4 +58,6 @@ Components for a native coding-agent window. Each compiles on its own with
 - Live Terminal: [LiveTerminal.swift](LiveTerminal.swift), interactive terminal pane with tabs and exit status
 - Permissions: [Permissions.swift](Permissions.swift), permission modes, approval prompts, allow/ask/deny rules
 - Run Control: [RunControl.swift](RunControl.swift), working bar, interrupt and steer, error recovery cards
+- Swarm: [Swarm.swift](Swarm.swift), a multi-agent swarm's overview, board, members, hive map and mentions graph
+- Swarm Timeline: [SwarmTimeline.swift](SwarmTimeline.swift), progress reel, timeline viewer, stall alerts, large hive, empty and loading states
 - Transcript: [Transcript.swift](Transcript.swift), long session transcript with find, folding, jump to latest

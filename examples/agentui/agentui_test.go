@@ -202,6 +202,23 @@ var elementSpecs = []elementSpec{
 		"Suggestion · Scrolled",
 		"Suggestion · Research agent",
 	}},
+	{file: "Swarm.swift", want: []string{
+		"Swarm",
+		"Swarm · Current Swarm",
+		"Swarm · Hive Map",
+		"Swarm · Mentions Graph",
+		"Swarm · Board",
+		"Swarm · Members",
+		"Swarm · Progress & Threads",
+		"Swarm · Starting",
+	}},
+	{file: "SwarmTimeline.swift", want: []string{
+		"Swarm · Progress Reel",
+		"Swarm · Timeline Viewer",
+		"Swarm · Stall & Alerts",
+		"Swarm · Large Hive",
+		"Swarm · Empty & Loading",
+	}},
 	{file: "Task.swift", want: []string{
 		"Task",
 		"Task · Running",
