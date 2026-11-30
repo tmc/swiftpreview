@@ -1076,7 +1076,8 @@ func (g *galleryWindow) view() ui.View {
 	toolbar := ui.HStack(toolbarItems...).
 		Spacing(10).
 		PaddingEdges(ui.EdgeHorizontal, 16).
-		PaddingEdges(ui.EdgeVertical, 10)
+		PaddingEdges(ui.EdgeVertical, 10).
+		Erased()
 
 	var body ui.View
 	if focusedID != "" {
@@ -1087,10 +1088,14 @@ func (g *galleryWindow) view() ui.View {
 	if focusedID == "" {
 		body = g.gridView(visibleTiles, dark, liveOn, cardBg, cardBorder, cursorsByTile)
 	}
+	// Type-erase each region so a change inside one (a new tile, a status
+	// message, a cursor) does not change the root view's type. A root type
+	// change rebuilds every ScrollView and resets its scroll offset.
+	body = body.Erased()
 
 	var content ui.View = body
 	if sidebarOn {
-		sidebar := g.agentsSidebarView(allTiles, activeCursors, annotations, dark, cardBg, cardBorder)
+		sidebar := g.agentsSidebarView(allTiles, activeCursors, annotations, dark, cardBg, cardBorder).Erased()
 		content = ui.HStack(
 			body.FillSize(),
 			ui.Divider(),
@@ -1145,8 +1150,10 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark, liveOn bool, cardBg,
 		for i := range columns {
 			columns[i] = ui.FlexibleGridItem(280, 640)
 		}
+		// Erase the grid so the ScrollView's type, and with it the user's
+		// scroll offset, survives tiles being added or changing shape.
 		return ui.ScrollView(
-			ui.LazyVGrid(columns, spacing, cards...).Padding(16),
+			ui.LazyVGrid(columns, spacing, cards...).Padding(16).Erased(),
 		).Axes(ui.AxisVertical).FillSize()
 	}).FillSize()
 }
