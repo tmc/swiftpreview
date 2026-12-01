@@ -110,3 +110,72 @@ func (st *state) registerAnnotationResource(s *mcp.Server) {
 		}, nil
 	})
 }
+
+func (st *state) handleResourceSubscribe(_ context.Context, req *mcp.SubscribeRequest) error {
+	if req == nil || req.Params == nil || req.Params.URI != humanSelectionResourceURI {
+		return nil
+	}
+	st.annMu.Lock()
+	defer st.annMu.Unlock()
+	st.annSubscribers++
+	if st.annWatchStop == nil {
+		stop := make(chan struct{})
+		st.annWatchStop = stop
+		poll := st.annPollPeriod
+		if poll <= 0 {
+			poll = 500 * time.Millisecond
+		}
+		go st.watchAnnotationsFile(stop, poll)
+	}
+	return nil
+}
+
+func (st *state) handleResourceUnsubscribe(_ context.Context, req *mcp.UnsubscribeRequest) error {
+	if req == nil || req.Params == nil || req.Params.URI != humanSelectionResourceURI {
+		return nil
+	}
+	st.annMu.Lock()
+	defer st.annMu.Unlock()
+	if st.annSubscribers > 0 {
+		st.annSubscribers--
+	}
+	if st.annSubscribers == 0 && st.annWatchStop != nil {
+		close(st.annWatchStop)
+		st.annWatchStop = nil
+	}
+	return nil
+}
+
+func (st *state) watchAnnotationsFile(stop <-chan struct{}, poll time.Duration) {
+	path := st.annotationsPath()
+	var lastMod time.Time
+	var lastSize int64
+	if fi, err := os.Stat(path); err == nil {
+		lastMod = fi.ModTime()
+		lastSize = fi.Size()
+	}
+
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			fi, err := os.Stat(path)
+			if err != nil {
+				continue
+			}
+			if !fi.ModTime().Equal(lastMod) || fi.Size() != lastSize {
+				lastMod = fi.ModTime()
+				lastSize = fi.Size()
+				if st.server != nil {
+					_ = st.server.ResourceUpdated(context.Background(), &mcp.ResourceUpdatedNotificationParams{
+						URI: humanSelectionResourceURI,
+					})
+				}
+			}
+		}
+	}
+}

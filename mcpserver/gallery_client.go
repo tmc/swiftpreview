@@ -42,13 +42,20 @@ type galleryCursorPayload struct {
 
 type galleryCtlReq struct {
 	Command string                `json:"command"`
+	Arg     string                `json:"arg,omitempty"`
 	Tile    *galleryTilePayload   `json:"tile,omitempty"`
 	Cursor  *galleryCursorPayload `json:"cursor,omitempty"`
 }
 
 type galleryCtlResp struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	OK            bool   `json:"ok"`
+	Error         string `json:"error,omitempty"`
+	PID           int    `json:"pid,omitempty"`
+	SelectedIndex int    `json:"selected_index,omitempty"`
+	SelectedName  string `json:"selected_name,omitempty"`
+	DarkMode      bool   `json:"dark_mode,omitempty"`
+	TileID        string `json:"tile_id,omitempty"`
+	TileAction    string `json:"tile_action,omitempty"`
 }
 
 func resolveGalleryAgentID(explicit string) string {
@@ -79,21 +86,37 @@ func defaultGalleryTileID(explicitTile, file, component string) string {
 	if s := strings.TrimSpace(explicitTile); s != "" && !strings.EqualFold(s, "none") {
 		return s
 	}
-	base := ""
+	return stableGalleryTileID("", file, component)
+}
+
+// stableGalleryTileID formats a reorder-stable gallery tile ID of the form
+// <prefix>-<file-stem>-<name-slug> (omitting empty or duplicated segments).
+func stableGalleryTileID(prefix, file, name string) string {
+	var parts []string
+	addPart := func(raw string) {
+		slug := sanitizeFilenamePortable(raw)
+		if strings.TrimSpace(raw) == "" {
+			return
+		}
+		if len(parts) > 0 && strings.EqualFold(parts[len(parts)-1], slug) {
+			return
+		}
+		parts = append(parts, slug)
+	}
+	if p := strings.TrimSpace(prefix); p != "" && !strings.EqualFold(p, "none") {
+		addPart(p)
+	}
 	if file != "" {
-		base = strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+		stem := strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))
+		addPart(stem)
 	}
-	comp := sanitizeFilenamePortable(component)
-	if base != "" && comp != "" && !strings.EqualFold(base, comp) {
-		return sanitizeFilenamePortable(base + "-" + comp)
+	if strings.TrimSpace(name) != "" {
+		addPart(name)
 	}
-	if comp != "" {
-		return comp
+	if len(parts) == 0 {
+		return "preview"
 	}
-	if base != "" {
-		return sanitizeFilenamePortable(base)
-	}
-	return "preview"
+	return strings.Join(parts, "-")
 }
 
 func (st *state) gallerySocketPath(explicitTile string) string {
@@ -116,25 +139,89 @@ func (st *state) gallerySocketPath(explicitTile string) string {
 	return ""
 }
 
-func sendGalleryCtl(sock string, req galleryCtlReq) bool {
+func sendGalleryCtlResp(sock string, req galleryCtlReq) (galleryCtlResp, error) {
 	// Generous timeouts: on a machine saturated by swift-frontend jobs the
 	// gallery can take seconds to answer, and a short deadline reported
 	// failure for upserts that had landed.
 	conn, err := net.DialTimeout("unix", sock, 2*time.Second)
 	if err != nil {
-		return false
+		return galleryCtlResp{}, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		return false
+		return galleryCtlResp{}, err
 	}
 	var resp galleryCtlResp
 	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		return false
+		return galleryCtlResp{}, err
 	}
-	return resp.OK
+	if !resp.OK {
+		if resp.Error != "" {
+			return resp, fmt.Errorf("%s", resp.Error)
+		}
+		return resp, fmt.Errorf("ctl command %q failed", req.Command)
+	}
+	return resp, nil
+}
+
+func sendGalleryCtl(sock string, req galleryCtlReq) bool {
+	_, err := sendGalleryCtlResp(sock, req)
+	return err == nil
+}
+
+// findLiveCtlTarget locates a running swiftpreview show or gallery window
+// socket and verifies it responds to a status probe.
+func (st *state) findLiveCtlTarget(explicitSock string) (sock string, isGallery bool, status galleryCtlResp, ok bool) {
+	type candidate struct {
+		path      string
+		isGallery bool
+	}
+	var cands []candidate
+	add := func(p string, gal bool) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		for _, c := range cands {
+			if c.path == p {
+				return
+			}
+		}
+		cands = append(cands, candidate{path: p, isGallery: gal})
+	}
+
+	if explicitSock != "" {
+		isGal := strings.Contains(strings.ToLower(filepath.Base(explicitSock)), "gallery")
+		add(explicitSock, isGal)
+	}
+	if st.opts.CtlSocket != "" {
+		add(st.opts.CtlSocket, false)
+	}
+	add(filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock"), false)
+	if galSock := st.gallerySocketPath(""); galSock != "" {
+		add(galSock, true)
+	}
+
+	for _, c := range cands {
+		if _, err := os.Stat(c.path); err != nil {
+			continue
+		}
+		resp, err := sendGalleryCtlResp(c.path, galleryCtlReq{Command: "status"})
+		if err != nil {
+			continue
+		}
+		// Resolve symlinks (e.g. swiftpreview-ctl-latest.sock) so the caller
+		// sees the concrete socket path of the owning process.
+		resolved := c.path
+		if target, rErr := filepath.EvalSymlinks(c.path); rErr == nil && target != "" {
+			resolved = target
+		}
+		isGal := c.isGallery || strings.Contains(strings.ToLower(filepath.Base(resolved)), "gallery")
+		return resolved, isGal, resp, true
+	}
+	return "", false, galleryCtlResp{}, false
 }
 
 // publishGalleryCursor sends a best-effort ghost cursor / activity update to

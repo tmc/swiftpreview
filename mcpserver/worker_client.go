@@ -41,6 +41,11 @@ type workerReq struct {
 	ColorScheme              string            `json:"color_scheme,omitempty"`
 	Renderer                 string            `json:"renderer,omitempty"`
 	ColorSpace               string            `json:"color_space,omitempty"`
+	CaptureMode              string            `json:"capture_mode,omitempty"`
+	IncludeWindowChrome      bool              `json:"include_window_chrome,omitempty"`
+	SettleMS                 int64             `json:"settle_ms,omitempty"`
+	DisableAnimations        bool              `json:"disable_animations,omitempty"`
+	InactiveWindow           bool              `json:"inactive_window,omitempty"`
 	WaitMS                   int64             `json:"wait_ms,omitempty"`
 	FramesMS                 []int64           `json:"frames_ms,omitempty"`
 	Actions                  []workerActionReq `json:"actions,omitempty"`
@@ -52,9 +57,14 @@ type workerReq struct {
 
 type workerFrameResp struct {
 	OffsetMS           int64                  `json:"offset_ms,omitempty"`
+	RequestedOffsetMS  int64                  `json:"requested_offset_ms,omitempty"`
+	ActualOffsetMS     int64                  `json:"actual_offset_ms,omitempty"`
+	Settled            bool                   `json:"settled,omitempty"`
 	PNGPath            string                 `json:"png_path"`
 	Width              float64                `json:"width"`
 	Height             float64                `json:"height"`
+	FittingWidth       float64                `json:"fitting_width,omitempty"`
+	FittingHeight      float64                `json:"fitting_height,omitempty"`
 	PixelWidth         int                    `json:"pixel_width,omitempty"`
 	PixelHeight        int                    `json:"pixel_height,omitempty"`
 	ColorSpace         string                 `json:"color_space,omitempty"`
@@ -69,6 +79,11 @@ type workerResp struct {
 	Error              string                 `json:"error,omitempty"`
 	Width              float64                `json:"width,omitempty"`
 	Height             float64                `json:"height,omitempty"`
+	FittingWidth       float64                `json:"fitting_width,omitempty"`
+	FittingHeight      float64                `json:"fitting_height,omitempty"`
+	RequestedOffsetMS  int64                  `json:"requested_offset_ms,omitempty"`
+	ActualOffsetMS     int64                  `json:"actual_offset_ms,omitempty"`
+	Settled            bool                   `json:"settled,omitempty"`
 	PixelWidth         int                    `json:"pixel_width,omitempty"`
 	PixelHeight        int                    `json:"pixel_height,omitempty"`
 	ColorSpace         string                 `json:"color_space,omitempty"`

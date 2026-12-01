@@ -4,13 +4,32 @@ import (
 	"fmt"
 	"image/png"
 	"os"
+
+	"github.com/tmc/swiftpreview/internal/visualoracle"
 )
 
 // VisualLintReport summarizes lightweight automated visual checks on a rendered PNG.
 type VisualLintReport struct {
 	BlankFrame        bool     `json:"blank_frame,omitempty"`
 	PlaceholderPixels int      `json:"placeholder_pixels,omitempty"`
+	LargeBlackRegion  bool     `json:"large_black_region,omitempty"`
+	IntrinsicOverflow bool     `json:"intrinsic_overflow,omitempty"`
 	Warnings          []string `json:"warnings,omitempty"`
+}
+
+// recordOverflow checks whether fittingW x fittingH exceeds renderW x renderH
+// by more than 1pt and appends a warning to r.
+func (r *VisualLintReport) recordOverflow(renderW, renderH, fittingW, fittingH float64) (string, bool) {
+	if r == nil {
+		return "", false
+	}
+	iss, ok := visualoracle.CheckOverflow(renderW, renderH, fittingW, fittingH)
+	if !ok {
+		return "", false
+	}
+	r.IntrinsicOverflow = true
+	r.Warnings = append(r.Warnings, iss.Message)
+	return iss.Message, true
 }
 
 // lintPNG decodes a rendered PNG and checks for completely uniform/blank frames
@@ -89,7 +108,11 @@ func lintPNG(path string) *VisualLintReport {
 		report.Warnings = append(report.Warnings, "rendered frame is uniform/blank")
 	}
 	if placeholderPixels >= 16 {
-		report.Warnings = append(report.Warnings, fmt.Sprintf("detected %d placeholder-yellow pixels (possible ImageRenderer unsupported view; use renderer=\"hosting\")", placeholderPixels))
+		report.Warnings = append(report.Warnings, fmt.Sprintf("detected %d placeholder-yellow pixels (possible ImageRenderer unsupported view; use renderer=\"hosting\" or capture_mode=\"window\")", placeholderPixels))
+	}
+	if iss, ok := visualoracle.DetectLargeBlackRegion(img); ok {
+		report.LargeBlackRegion = true
+		report.Warnings = append(report.Warnings, iss.Message)
 	}
 	return report
 }

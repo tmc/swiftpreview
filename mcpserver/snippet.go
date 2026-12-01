@@ -23,9 +23,10 @@ const (
 
 // RunCodeSnippetInput is the input schema for run_code_snippet.
 type RunCodeSnippetInput struct {
-	Code           string   `json:"code" jsonschema:"Swift source code to compile and execute"`
-	Imports        []string `json:"imports,omitempty" jsonschema:"Optional Swift module imports to prepend (Foundation is always imported)"`
-	TimeoutSeconds int      `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout in seconds (default 15)"`
+	Code            string   `json:"code" jsonschema:"Swift source code to compile and execute"`
+	Imports         []string `json:"imports,omitempty" jsonschema:"Optional Swift module imports to prepend (Foundation is always imported)"`
+	TimeoutSeconds  int      `json:"timeout_seconds,omitempty" jsonschema:"Execution timeout in seconds (default 15)"`
+	ImplicitDynamic bool     `json:"implicit_dynamic,omitempty" jsonschema:"Pass -Xfrontend -enable-implicit-dynamic to swiftc (default false)"`
 }
 
 // RunCodeSnippetOutput is the structured output of run_code_snippet.
@@ -75,7 +76,8 @@ func (st *state) handleRunCodeSnippet(ctx context.Context, args RunCodeSnippetIn
 	defer cancelCompile()
 
 	compileStart := time.Now()
-	compileCmd := exec.CommandContext(compileCtx, "swiftc", "-Onone", "-o", binPath, srcPath)
+	compileArgs := buildSnippetCompileArgs(binPath, srcPath, args.ImplicitDynamic)
+	compileCmd := exec.CommandContext(compileCtx, "swiftc", compileArgs...)
 	var compileOut, compileErr bytes.Buffer
 	compileCmd.Stdout = &compileOut
 	compileCmd.Stderr = &compileErr
@@ -156,4 +158,13 @@ func buildSnippetSource(code string, imports []string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+func buildSnippetCompileArgs(binPath, srcPath string, implicitDynamic bool) []string {
+	args := []string{"-Onone"}
+	if implicitDynamic {
+		args = append(args, "-Xfrontend", "-enable-implicit-dynamic")
+	}
+	args = append(args, "-o", binPath, srcPath)
+	return args
 }

@@ -87,7 +87,7 @@ func (st *state) handleComparePreview(ctx context.Context, args ComparePreviewIn
 		if len(args.Files) == 0 {
 			return nil, ComparePreviewOutput{}, fmt.Errorf("either candidate_png or files is required")
 		}
-		_, rOut, nodes, err := st.renderPreviewCore(ctx, RenderPreviewInput{
+		_, rOut, nodes, err := st.renderPreviewCore(ctx, nil, RenderPreviewInput{
 			Files:                    args.Files,
 			DepFiles:                 args.DepFiles,
 			VirtualFiles:             args.VirtualFiles,

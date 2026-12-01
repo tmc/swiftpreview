@@ -10,16 +10,21 @@ import (
 // reporting (applied_overrides) and override-tagged snapshot filenames
 // (matching Xcode 27.3 176531615, e.g. Name-dark-600x400-ax.png).
 type renderOverrides struct {
-	ColorScheme       string
-	Width             float64
-	Height            float64
-	ExplicitSize      bool
-	Fit               bool
-	Scale             float64
-	ExplicitScale     bool
-	ColorSpace        string
-	AccessibilityMode bool
-	Variant           string
+	ColorScheme         string
+	Width               float64
+	Height              float64
+	ExplicitSize        bool
+	Fit                 bool
+	Scale               float64
+	ExplicitScale       bool
+	ColorSpace          string
+	AccessibilityMode   bool
+	Variant             string
+	CaptureMode         string
+	IncludeWindowChrome bool
+	Settle              string
+	DisableAnimations   bool
+	InactiveWindow      bool
 }
 
 func (o renderOverrides) tags() []string {
@@ -73,7 +78,63 @@ func (o renderOverrides) appliedOverrides() []string {
 	if o.AccessibilityMode {
 		out = append(out, "accessibility_mode=true")
 	}
+	if cm := strings.ToLower(strings.TrimSpace(o.CaptureMode)); cm != "" && cm != "hosting" {
+		out = append(out, "capture_mode="+cm)
+	}
+	if o.IncludeWindowChrome {
+		out = append(out, "include_window_chrome=true")
+	}
+	if s := strings.TrimSpace(o.Settle); s != "" {
+		out = append(out, "settle="+s)
+	}
+	if o.DisableAnimations {
+		out = append(out, "disable_animations=true")
+	}
+	if o.InactiveWindow {
+		out = append(out, "inactive_window=true")
+	}
 	return out
+}
+
+// reconcileSizeOverrides verifies that an explicit width/height override was
+// honored and checks whether the view's intrinsic fitting size exceeded the
+// requested dimensions (C14). It returns the truthful applied_overrides slice
+// and any warnings to surface to the caller.
+func reconcileSizeOverrides(applied []string, reqW, reqH, actualW, actualH, fitW, fitH float64, fit bool) ([]string, []string) {
+	if fit || (reqW <= 0 && reqH <= 0) {
+		return applied, nil
+	}
+	var warnings []string
+	out := append([]string(nil), applied...)
+
+	if actualW > 0 && actualH > 0 {
+		wMismatch := reqW > 0 && math.Abs(actualW-reqW) > 1
+		hMismatch := reqH > 0 && math.Abs(actualH-reqH) > 1
+		if wMismatch || hMismatch {
+			for i, ov := range out {
+				if strings.HasPrefix(ov, "size=") {
+					out[i] = fmt.Sprintf("%s (actual=%dx%d)", ov, int(math.Round(actualW)), int(math.Round(actualH)))
+					break
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf("requested size %.0fx%.0fpt was overridden to %.0fx%.0fpt by the preview layout", reqW, reqH, actualW, actualH))
+		}
+	}
+
+	if fitW > 0 && fitH > 0 {
+		overflowW := reqW > 0 && fitW > reqW+1
+		overflowH := reqH > 0 && fitH > reqH+1
+		if overflowW || overflowH {
+			for i, ov := range out {
+				if strings.HasPrefix(ov, "size=") && !strings.Contains(ov, "intrinsic=") {
+					out[i] = fmt.Sprintf("%s (intrinsic=%dx%d)", ov, int(math.Round(fitW)), int(math.Round(fitH)))
+					break
+				}
+			}
+			warnings = append(warnings, fmt.Sprintf("intrinsic fitting size %.0fx%.0fpt exceeds requested %.0fx%.0fpt (root .frame or content may clip; pass fit: true or increase width/height)", fitW, fitH, reqW, reqH))
+		}
+	}
+	return out, warnings
 }
 
 func overrideTaggedFilename(index int, previewName string, overrides renderOverrides, ext string) string {

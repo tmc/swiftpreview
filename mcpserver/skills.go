@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -324,19 +325,46 @@ type skillsTransport struct {
 func (t skillsTransport) Connect(ctx context.Context) (mcp.Connection, error) {
 	c, err := t.Transport.Connect(ctx)
 	if err != nil {
+		if t.shouldLog() {
+			LogLifecycleEvent("connect_error", err)
+		}
 		return nil, err
 	}
-	return skillsConn{c}, nil
+	if t.shouldLog() {
+		LogLifecycleEvent("connected", nil)
+	}
+	return skillsConn{Connection: c, logEvents: t.shouldLog()}, nil
+}
+
+func (t skillsTransport) shouldLog() bool {
+	if env := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_MCP_LOG")); env != "" {
+		return !strings.EqualFold(env, "none")
+	}
+	// Avoid creating stray log files in $TMPDIR during in-memory unit tests.
+	_, isInMem := t.Transport.(*mcp.InMemoryTransport)
+	return !isInMem
 }
 
 type skillsConn struct {
 	mcp.Connection
+	logEvents bool
+}
+
+func (c skillsConn) Close() error {
+	err := c.Connection.Close()
+	if c.logEvents {
+		LogLifecycleEvent("closed", err)
+	}
+	return err
 }
 
 func (c skillsConn) Read(ctx context.Context) (jsonrpc.Message, error) {
 	for {
 		msg, err := c.Connection.Read(ctx)
 		if err != nil {
+			if c.logEvents {
+				LogLifecycleEvent("read_ended", err)
+			}
 			return nil, err
 		}
 		req, ok := msg.(*jsonrpc.Request)

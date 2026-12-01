@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,6 +18,20 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+var (
+	xcodeInitStepTimeout   = 15 * time.Second
+	xcodeRenderStepTimeout = 75 * time.Second
+)
+
+func xcodeStepTimeout(envKey string, fallback time.Duration) time.Duration {
+	if s := strings.TrimSpace(os.Getenv(envKey)); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
 
 // renderViaXcodeBridge invokes Xcode's native RenderPreview MCP tool via
 // `xcrun mcpbridge` when the caller explicitly requests backend: "xcode".
@@ -29,7 +44,9 @@ func (st *state) renderViaXcodeBridge(ctx context.Context, args RenderPreviewInp
 		return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: resolve %q: %w", args.Files[0], err)
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	initTimeout := xcodeStepTimeout("SWIFTPREVIEW_XCODE_INIT_TIMEOUT", xcodeInitStepTimeout)
+	renderTimeout := xcodeStepTimeout("SWIFTPREVIEW_XCODE_RENDER_TIMEOUT", xcodeRenderStepTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, initTimeout+renderTimeout+5*time.Second)
 	defer cancel()
 
 	bridgeExe := "xcrun"
@@ -77,7 +94,7 @@ func (st *state) renderViaXcodeBridge(ctx context.Context, args RenderPreviewInp
 		return wErr
 	}
 
-	// 1. MCP initialize handshake.
+	// 1. MCP initialize handshake (per-step timeout to catch Xcode permission stalls).
 	if err := send(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -90,7 +107,13 @@ func (st *state) renderViaXcodeBridge(ctx context.Context, args RenderPreviewInp
 	}); err != nil {
 		return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: initialize write: %w", err)
 	}
-	if _, err := readJSONRPCResponse(reader, 1); err != nil {
+	initCtx, cancelInit := context.WithTimeout(callCtx, initTimeout)
+	_, err = readJSONRPCResponseWithContext(initCtx, reader, 1)
+	cancelInit()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: initialize timed out after %s — open Xcode and approve in Xcode if a permission dialog is waiting (or verify Xcode is running with a project open)", initTimeout)
+		}
 		return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: initialize failed (%w): %s", err, strings.TrimSpace(stderrBuf.String()))
 	}
 
@@ -128,8 +151,13 @@ func (st *state) renderViaXcodeBridge(ctx context.Context, args RenderPreviewInp
 		return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: tools/call write: %w", err)
 	}
 
-	rawResult, err := readJSONRPCResponse(reader, 2)
+	renderCtx, cancelRender := context.WithTimeout(callCtx, renderTimeout)
+	rawResult, err := readJSONRPCResponseWithContext(renderCtx, reader, 2)
+	cancelRender()
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: RenderPreview timed out after %s — check Xcode for a pending permission prompt (approve in Xcode) or build dialog", renderTimeout)
+		}
 		return nil, RenderPreviewOutput{}, fmt.Errorf("backend=xcode: RenderPreview failed (%w): %s", err, strings.TrimSpace(stderrBuf.String()))
 	}
 	renderMS := time.Since(start).Milliseconds()
@@ -212,6 +240,24 @@ func (st *state) renderViaXcodeBridge(ctx context.Context, args RenderPreviewInp
 		content = append(content, &mcp.ImageContent{Data: imgBytes, MIMEType: mimeType})
 	}
 	return &mcp.CallToolResult{Content: content}, out, nil
+}
+
+func readJSONRPCResponseWithContext(ctx context.Context, r *bufio.Reader, wantID int) (json.RawMessage, error) {
+	type res struct {
+		raw json.RawMessage
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		raw, err := readJSONRPCResponse(r, wantID)
+		ch <- res{raw: raw, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case out := <-ch:
+		return out.raw, out.err
+	}
 }
 
 func readJSONRPCResponse(r *bufio.Reader, wantID int) (json.RawMessage, error) {
