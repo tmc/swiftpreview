@@ -349,6 +349,7 @@ printf '{"compile_ms":7,"dylib_path":"/tmp/mock-show.dylib","module_name":"MockS
 	})
 
 	t.Run("attaches to running gallery via ctl", func(t *testing.T) {
+		t.Setenv("TMPDIR", t.TempDir())
 		galSock, reqs := startMockCtl(t, "swiftpreview-gallery-test.sock", 5353)
 		st := &state{
 			opts: Options{

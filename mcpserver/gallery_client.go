@@ -199,6 +199,9 @@ func (st *state) findLiveCtlTarget(explicitSock string) (sock string, isGallery 
 	if st.opts.CtlSocket != "" {
 		add(st.opts.CtlSocket, false)
 	}
+	if s := strings.TrimSpace(st.opts.GallerySocket); s != "" {
+		add(s, true)
+	}
 	add(filepath.Join(os.TempDir(), "swiftpreview-ctl-latest.sock"), false)
 	if galSock := st.gallerySocketPath(""); galSock != "" {
 		add(galSock, true)
