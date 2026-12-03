@@ -576,7 +576,7 @@ func runRender(args []string) error {
 	fit := fs.Bool("fit", false, "size each preview to its intrinsic fittingSize (default when no explicit size or fixed layout)")
 	schemeName := fs.String("scheme", "auto", "color scheme: auto (uses .preferredColorScheme, default dark), dark, or light")
 	rendererName := fs.String("renderer", "hosting", "offscreen renderer: hosting or imagerenderer")
-	captureMode := fs.String("capture-mode", "", "hosting capture backend: hosting (default), layer, or window")
+	captureMode := fs.String("capture-mode", "", "hosting capture backend: hosting (default; auto-promotes NSSplitView and sheets/popovers to window), layer, or window (required for antialiased Capsule/RoundedRectangle strokes)")
 	windowChrome := fs.Bool("window-chrome", false, "include titled NSWindow frame, navigationTitle, and toolbar chrome")
 	settleStr := fs.String("settle", "", "poll frames up to this duration until two consecutive captures converge (e.g. 500ms)")
 	disableAnimations := fs.Bool("disable-animations", false, "disable implicit CoreAnimation/AppKit animations during still capture")
