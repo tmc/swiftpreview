@@ -3,12 +3,14 @@
 package agentui
 
 import (
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -277,13 +279,15 @@ type fileResult struct {
 }
 
 var (
-	results  []fileResult
+	results  = map[string]fileResult{}
 	setupErr error
 )
 
 // TestMain compiles and renders on the locked main thread, before the
-// tests run on other goroutines.
+// tests run on other goroutines. It renders only the files whose
+// subtests -run selects, so go test -run TestElements/Swarm is quick.
 func TestMain(m *testing.M) {
+	flag.Parse()
 	tmpDir, err := os.MkdirTemp("", "swiftpreview-agentui-test-")
 	if err != nil {
 		setupErr = err
@@ -303,9 +307,26 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func renderAll(cacheDir, outDir string) []fileResult {
-	var out []fileResult
+// selected reports whether the -run pattern selects subtest sub of test.
+func selected(test, sub string) bool {
+	parts := strings.Split(flag.Lookup("test.run").Value.String(), "/")
+	for i, name := range []string{test, sub} {
+		if i >= len(parts) || parts[i] == "" {
+			continue
+		}
+		if re, err := regexp.Compile(parts[i]); err == nil && !re.MatchString(name) {
+			return false
+		}
+	}
+	return true
+}
+
+func renderAll(cacheDir, outDir string) map[string]fileResult {
+	out := map[string]fileResult{}
 	for _, spec := range elementSpecs {
+		if !selected("TestElements", strings.TrimSuffix(spec.file, ".swift")) {
+			continue
+		}
 		res := fileResult{file: spec.file}
 		bundle, err := preview.CompileAndLoadWithOptions(preview.CompileOptions{
 			CacheDir: cacheDir,
@@ -313,7 +334,7 @@ func renderAll(cacheDir, outDir string) []fileResult {
 		}, spec.file)
 		if err != nil {
 			res.compileErr = err
-			out = append(out, res)
+			out[spec.file] = res
 			continue
 		}
 		var entries []*preview.Entry
@@ -338,7 +359,7 @@ func renderAll(cacheDir, outDir string) []fileResult {
 			})
 			res.previews = append(res.previews, p)
 		}
-		out = append(out, res)
+		out[spec.file] = res
 	}
 	return out
 }
@@ -347,12 +368,12 @@ func TestElements(t *testing.T) {
 	if setupErr != nil {
 		t.Fatalf("setup: %v", setupErr)
 	}
-	if len(results) != len(elementSpecs) {
-		t.Fatalf("got %d file results, want %d", len(results), len(elementSpecs))
-	}
-	for i, res := range results {
-		spec := elementSpecs[i]
+	for _, spec := range elementSpecs {
 		t.Run(strings.TrimSuffix(spec.file, ".swift"), func(t *testing.T) {
+			res, ok := results[spec.file]
+			if !ok {
+				t.Fatalf("%s was not rendered", spec.file)
+			}
 			if res.compileErr != nil {
 				t.Fatalf("compile %s with %s: %v", spec.file, primitives, res.compileErr)
 			}

@@ -3,12 +3,14 @@
 package notebooklm
 
 import (
+	"flag"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -41,15 +43,20 @@ type renderedPreview struct {
 }
 
 var (
-	files    []string
+	files []string
+	// names and perFile cover every preview, rendered or not.
+	names    []string
+	perFile  = map[string]int{}
 	rendered []renderedPreview
 	setupErr error
 )
 
 // TestMain compiles every file into one module and renders every preview
 // on the locked main thread, before the tests run on other goroutines.
+// It renders only the previews whose subtests -run selects.
 // Set SWIFTPREVIEW_NOTEBOOKLM_OUT to keep the PNGs.
 func TestMain(m *testing.M) {
+	flag.Parse()
 	tmpDir, err := os.MkdirTemp("", "swiftpreview-notebooklm-test-")
 	if err != nil {
 		setupErr = err
@@ -93,6 +100,11 @@ func renderAll(cacheDir, outDir string) error {
 		return a.Line - b.Line
 	})
 	for i, e := range entries {
+		names = append(names, e.Name)
+		perFile[filepath.Base(e.FileID)]++
+		if !selected("TestPreviews", slug(e.Name)) {
+			continue
+		}
 		p := renderedPreview{
 			file:    filepath.Base(e.FileID),
 			name:    e.Name,
@@ -108,6 +120,20 @@ func renderAll(cacheDir, outDir string) error {
 		rendered = append(rendered, p)
 	}
 	return nil
+}
+
+// selected reports whether the -run pattern selects subtest sub of test.
+func selected(test, sub string) bool {
+	parts := strings.Split(flag.Lookup("test.run").Value.String(), "/")
+	for i, name := range []string{test, sub} {
+		if i >= len(parts) || parts[i] == "" {
+			continue
+		}
+		if re, err := regexp.Compile(parts[i]); err == nil && !re.MatchString(name) {
+			return false
+		}
+	}
+	return true
 }
 
 func slug(name string) string {
@@ -127,24 +153,22 @@ func TestPreviews(t *testing.T) {
 	if setupErr != nil {
 		t.Fatalf("setup: %v", setupErr)
 	}
-	byFile := map[string]int{}
 	seen := map[string]bool{}
-	for _, p := range rendered {
-		byFile[p.file]++
-		if seen[p.name] {
-			t.Errorf("duplicate preview name %q", p.name)
+	for _, name := range names {
+		if seen[name] {
+			t.Errorf("duplicate preview name %q", name)
 		}
-		seen[p.name] = true
+		seen[name] = true
 	}
 	for _, f := range files {
-		if byFile[f] == 0 {
+		if perFile[f] == 0 {
 			t.Errorf("%s has no previews", f)
 		}
 	}
 	for _, p := range rendered {
 		t.Run(slug(p.name), func(t *testing.T) { checkPreview(t, p) })
 	}
-	t.Logf("%d previews in %d files", len(rendered), len(files))
+	t.Logf("rendered %d of %d previews in %d files", len(rendered), len(names), len(files))
 }
 
 func checkPreview(t *testing.T, p renderedPreview) {
