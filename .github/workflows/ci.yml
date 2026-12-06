@@ -24,3 +24,26 @@ jobs:
 
       - name: Test
         run: go test -mod=readonly -count=1 . ./skills/... ./internal/visualoracle/... ./previewtest/...
+
+  examples-build:
+    # Verify the examples branch compiles against the current main module.
+    runs-on: macos-15
+    env:
+      GOWORK: "off"
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Compile examples against current module
+        run: |
+          if git fetch --no-tags --depth=1 origin examples:refs/remotes/origin/examples 2>/dev/null; then
+            git checkout origin/examples -- examples
+            go vet -mod=readonly ./examples/...
+            go test -mod=readonly -run=^$ ./examples/...
+          else
+            echo "origin/examples branch not present; skipping"
+          fi

@@ -167,13 +167,15 @@ The go-sdk rejects methods it does not know, so `skills/list` and `skills/get` a
 
 ## Examples
 
-The examples live on the `examples` branch, built on the current core:
+The examples live on the `examples` branch, built on the current core. Check it out with `git switch examples` (or `git fetch origin examples && git switch examples`):
 
 | Directory | Contents |
 | --- | --- |
 | `examples/charts` | Swift Charts previews: product charts, API limits, generative and simulation charts |
 | `examples/agentui` | SwiftUI ports of the shadcn/ui AI Elements |
 | `examples/agentsession` | An agent session rendered with agentui |
+| `examples/notebooklm` | Views of a NotebookLM Mac app |
+| `examples/swarmui` | Swarm session overview and analysis controls |
 | `examples/showcase` | Animated Canvas and TimelineView previews |
 | `examples/benchstat` | benchstat output and an agent trajectory rendered as previews |
 
