@@ -3,11 +3,14 @@
 package main
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -24,16 +27,18 @@ func writeGalleryTestPNG(t *testing.T, path string, w, h int) {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	bg := color.RGBA{R: 30, G: 40, B: 60, A: 255}
-	for y := 0; y < h; y++ {
-		for x := 0; x < w; x++ {
-			img.SetRGBA(x, y, bg)
-		}
+	for i := 0; i < len(img.Pix); i += 4 {
+		img.Pix[i] = bg.R
+		img.Pix[i+1] = bg.G
+		img.Pix[i+2] = bg.B
+		img.Pix[i+3] = bg.A
 	}
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatalf("create %s: %v", path, err)
 	}
-	if err := png.Encode(f, img); err != nil {
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(f, img); err != nil {
 		_ = f.Close()
 		t.Fatalf("encode %s: %v", path, err)
 	}
@@ -579,5 +584,224 @@ func TestGalleryAsyncDylibLoadOffMainThread(t *testing.T) {
 	g.mu.RUnlock()
 	if !hasErr || loading {
 		t.Fatalf("unexpected bundle state after load: hasErr=%v loading=%v", hasErr, loading)
+	}
+}
+
+func TestGalleryThumbnailDownsamplingAndEviction(t *testing.T) {
+	dir := t.TempDir()
+	g := newGalleryWindow(true, filepath.Join(dir, "ann.json"))
+	defer g.Close()
+
+	large1 := filepath.Join(dir, "large-1.png")
+	large2 := filepath.Join(dir, "large-2.png")
+	writeGalleryTestPNG(t, large1, 960, 600)
+	writeGalleryTestPNG(t, large2, 840, 560)
+
+	if err := g.UpsertTile(GalleryTile{TileID: "t1", PNGPath: large1}); err != nil {
+		t.Fatalf("UpsertTile(t1): %v", err)
+	}
+
+	thumb1 := g.thumbnailPath(large1)
+	if thumb1 == "" || thumb1 == large1 {
+		t.Fatalf("expected downsampled thumbnail path distinct from %s, got %q", large1, thumb1)
+	}
+	pxW, pxH, _, _, ok := pngDimensions(thumb1)
+	if !ok {
+		t.Fatalf("pngDimensions(%s) failed", thumb1)
+	}
+	if pxW > maxGridThumbPx || pxH > maxGridThumbPx {
+		t.Fatalf("thumbnail dimensions = %dx%d, want <= %d", pxW, pxH, maxGridThumbPx)
+	}
+	if pxW != maxGridThumbPx || pxH != 480 {
+		t.Fatalf("thumbnail dimensions = %dx%d, want %dx480", pxW, pxH, maxGridThumbPx)
+	}
+
+	// Second call hits cache and returns the exact same file.
+	if thumb1Again := g.thumbnailPath(large1); thumb1Again != thumb1 {
+		t.Fatalf("expected cache hit %q, got %q", thumb1, thumb1Again)
+	}
+
+	// Updating tile to a new PNGPath evicts the old thumbnail file from disk and cache.
+	if err := g.UpsertTile(GalleryTile{TileID: "t1", PNGPath: large2}); err != nil {
+		t.Fatalf("UpsertTile(t1 update): %v", err)
+	}
+	if _, err := os.Stat(thumb1); !os.IsNotExist(err) {
+		t.Fatalf("expected evicted thumbnail %s to be deleted, stat err=%v", thumb1, err)
+	}
+
+	thumb2 := g.thumbnailPath(large2)
+	if thumb2 == "" || thumb2 == large2 {
+		t.Fatalf("expected downsampled thumbnail for large2, got %q", thumb2)
+	}
+
+	// Removing tile deletes thumb2 and clears thumbCache.
+	if !g.RemoveTile("t1") {
+		t.Fatal("RemoveTile(t1) = false, want true")
+	}
+	if _, err := os.Stat(thumb2); !os.IsNotExist(err) {
+		t.Fatalf("expected removed tile thumbnail %s to be deleted, stat err=%v", thumb2, err)
+	}
+	if got := g.thumbCacheLen(); got != 0 {
+		t.Fatalf("thumbCacheLen() = %d, want 0", got)
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func makeSyntheticPNGWithPHYsAndLargeIDAT(w, h uint32, dpi uint32, idatBytes int) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("\x89PNG\r\n\x1a\n")
+
+	writeChunk := func(ctype string, data []byte) {
+		var hdr [4]byte
+		binary.BigEndian.PutUint32(hdr[:], uint32(len(data)))
+		buf.Write(hdr[:])
+		buf.WriteString(ctype)
+		buf.Write(data)
+		buf.Write([]byte{0, 0, 0, 0}) // dummy CRC (not checked by header reader)
+	}
+
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8
+	ihdr[9] = 6
+	writeChunk("IHDR", ihdr)
+
+	if dpi > 0 {
+		phys := make([]byte, 9)
+		ppu := uint32(math.Round(float64(dpi) / 0.0254))
+		binary.BigEndian.PutUint32(phys[0:4], ppu)
+		binary.BigEndian.PutUint32(phys[4:8], ppu)
+		phys[8] = 1
+		writeChunk("pHYs", phys)
+	}
+
+	writeChunk("IDAT", make([]byte, idatBytes))
+	writeChunk("IEND", nil)
+	return buf.Bytes()
+}
+
+func TestPNGSizeCacheStreamingAndBounds(t *testing.T) {
+	// Streaming reader must parse IHDR + pHYs (144 DPI = 2x Retina) without reading the 2MB IDAT body.
+	raw := makeSyntheticPNGWithPHYsAndLargeIDAT(1400, 860, 144, 2<<20)
+	cr := &countingReader{r: bytes.NewReader(raw)}
+	pxW, pxH, ptW, ptH, ok := readPNGHeader(cr)
+	if !ok {
+		t.Fatal("readPNGHeader returned ok=false")
+	}
+	if pxW != 1400 || pxH != 860 {
+		t.Fatalf("px = %dx%d, want 1400x860", pxW, pxH)
+	}
+	if math.Abs(ptW-700) > 1 || math.Abs(ptH-430) > 1 {
+		t.Fatalf("pt = %.1fx%.1f, want ~700x430", ptW, ptH)
+	}
+	if cr.n > 8192 {
+		t.Fatalf("readPNGHeader read %d bytes (should stop at IDAT, <=8192)", cr.n)
+	}
+
+	// Verify pngSizeCache stays bounded at maxPNGSizeCacheEntries.
+	dir := t.TempDir()
+	pngBytes := makeSyntheticPNGWithPHYsAndLargeIDAT(64, 64, 72, 16)
+	for i := 0; i < maxPNGSizeCacheEntries+25; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("img-%04d.png", i))
+		if err := os.WriteFile(p, pngBytes, 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		if _, _, ok := pngPointSize(p); !ok {
+			t.Fatalf("pngPointSize(%s) failed", p)
+		}
+	}
+	if got := pngSizeCacheLen(); got > maxPNGSizeCacheEntries {
+		t.Fatalf("pngSizeCacheLen() = %d, want <= %d", got, maxPNGSizeCacheEntries)
+	}
+}
+
+func TestGalleryBundlePruningOnUpsertAndRemove(t *testing.T) {
+	g := newGalleryWindow(true, filepath.Join(t.TempDir(), "ann.json"))
+	defer g.Close()
+
+	if err := g.UpsertTile(GalleryTile{TileID: "p-1", DylibPath: "/tmp/a.dylib"}); err != nil {
+		t.Fatalf("UpsertTile(p-1): %v", err)
+	}
+	if err := g.UpsertTile(GalleryTile{TileID: "p-2", DylibPath: "/tmp/b.dylib"}); err != nil {
+		t.Fatalf("UpsertTile(p-2): %v", err)
+	}
+	if err := g.UpsertTile(GalleryTile{TileID: "q-1", DylibPath: "/tmp/err.dylib"}); err != nil {
+		t.Fatalf("UpsertTile(q-1): %v", err)
+	}
+
+	g.mu.Lock()
+	g.bundles["/tmp/a.dylib"] = &preview.Bundle{DylibPath: "/tmp/a.dylib"}
+	g.bundles["/tmp/b.dylib"] = &preview.Bundle{DylibPath: "/tmp/b.dylib"}
+	g.bundleErrs["/tmp/err.dylib"] = errors.New("boom")
+	g.mu.Unlock()
+
+	// Updating p-1 to a new dylib must prune /tmp/a.dylib.
+	if err := g.UpsertTile(GalleryTile{TileID: "p-1", DylibPath: "/tmp/a-v2.dylib"}); err != nil {
+		t.Fatalf("UpsertTile(p-1 v2): %v", err)
+	}
+	g.mu.RLock()
+	_, hasA := g.bundles["/tmp/a.dylib"]
+	_, hasB := g.bundles["/tmp/b.dylib"]
+	g.mu.RUnlock()
+	if hasA {
+		t.Fatal("expected /tmp/a.dylib to be pruned after tile upsert replaced DylibPath")
+	}
+	if !hasB {
+		t.Fatal("expected /tmp/b.dylib to remain while p-2 references it")
+	}
+
+	// Removing p-2 must prune /tmp/b.dylib.
+	if !g.RemoveTile("p-2") {
+		t.Fatal("RemoveTile(p-2) = false")
+	}
+	g.mu.RLock()
+	_, hasB = g.bundles["/tmp/b.dylib"]
+	g.mu.RUnlock()
+	if hasB {
+		t.Fatal("expected /tmp/b.dylib to be pruned after RemoveTile")
+	}
+
+	// RemoveTilesByPrefix("q-") must prune /tmp/err.dylib from bundleErrs.
+	if removed := g.RemoveTilesByPrefix("q-"); len(removed) != 1 {
+		t.Fatalf("RemoveTilesByPrefix(q-) = %v, want 1", removed)
+	}
+	g.mu.RLock()
+	_, hasErr := g.bundleErrs["/tmp/err.dylib"]
+	g.mu.RUnlock()
+	if hasErr {
+		t.Fatal("expected /tmp/err.dylib to be pruned after RemoveTilesByPrefix")
+	}
+}
+
+func TestGalleryAsyncRefreshAndWatchStopChannels(t *testing.T) {
+	g := newGalleryWindow(true, filepath.Join(t.TempDir(), "ann.json"))
+	g.enableAsyncRefresh()
+	g.notifyRefresh()
+	g.Close()
+	// Second Close is idempotent and must not panic or block.
+	g.Close()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watchPreviewFilesUntil(stop, []string{filepath.Join(t.TempDir(), "x.swift")}, nil, func() {})
+	}()
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("watchPreviewFilesUntil did not exit after stop channel closed")
 	}
 }

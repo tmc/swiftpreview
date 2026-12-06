@@ -368,6 +368,9 @@ func (w *liveWindow) submitAnnotation() {
 	}
 
 	if _, err := w.annotations.Add(ann); err != nil {
+		if ann.CropPNGPath != "" {
+			_ = os.Remove(ann.CropPNGPath)
+		}
 		w.status.Set(fmt.Sprintf("Annotation failed: %v", err))
 		return
 	}
@@ -850,6 +853,10 @@ func statStamp(path string) (fileStamp, bool) {
 }
 
 func watchPreviewFiles(paths []string, shouldReload func() bool, onChange func()) {
+	watchPreviewFilesUntil(nil, paths, shouldReload, onChange)
+}
+
+func watchPreviewFilesUntil(stop <-chan struct{}, paths []string, shouldReload func() bool, onChange func()) {
 	stamps := make(map[string]fileStamp, len(paths))
 	for _, p := range paths {
 		if st, ok := statStamp(p); ok {
@@ -858,21 +865,26 @@ func watchPreviewFiles(paths []string, shouldReload func() bool, onChange func()
 	}
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
-	for range ticker.C {
-		changed := false
-		for _, p := range paths {
-			cur, ok := statStamp(p)
-			if !ok {
-				continue
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			changed := false
+			for _, p := range paths {
+				cur, ok := statStamp(p)
+				if !ok {
+					continue
+				}
+				prev := stamps[p]
+				if !prev.exists || !cur.modTime.Equal(prev.modTime) || cur.size != prev.size {
+					stamps[p] = cur
+					changed = true
+				}
 			}
-			prev := stamps[p]
-			if !prev.exists || !cur.modTime.Equal(prev.modTime) || cur.size != prev.size {
-				stamps[p] = cur
-				changed = true
+			if changed && (shouldReload == nil || shouldReload()) {
+				onChange()
 			}
-		}
-		if changed && (shouldReload == nil || shouldReload()) {
-			onChange()
 		}
 	}
 }

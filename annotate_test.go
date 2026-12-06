@@ -184,6 +184,37 @@ func TestCropAnnotationPNG(t *testing.T) {
 	}
 }
 
+func TestAnnotationStoreClearDeletesCropPNGs(t *testing.T) {
+	dir := t.TempDir()
+	persistPath := filepath.Join(dir, "annotations.json")
+	store := newAnnotationStore(persistPath)
+
+	crop1 := filepath.Join(dir, "crop-1.png")
+	crop2 := filepath.Join(dir, "crop-2.png")
+	if err := os.WriteFile(crop1, []byte("fake-png-1"), 0o644); err != nil {
+		t.Fatalf("write crop1: %v", err)
+	}
+	if err := os.WriteFile(crop2, []byte("fake-png-2"), 0o644); err != nil {
+		t.Fatalf("write crop2: %v", err)
+	}
+
+	if _, err := store.Add(HumanAnnotation{PreviewName: "A", Note: "n1", CropPNGPath: crop1}); err != nil {
+		t.Fatalf("Add 1: %v", err)
+	}
+	if _, err := store.Add(HumanAnnotation{PreviewName: "B", Note: "n2", CropPNGPath: crop2}); err != nil {
+		t.Fatalf("Add 2: %v", err)
+	}
+
+	if err := store.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	for _, p := range []string{crop1, crop2} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected crop %s to be deleted on Clear, stat err=%v", p, err)
+		}
+	}
+}
+
 func TestNormalizeSelectionAndHitTest(t *testing.T) {
 	// Point click expands to 48x48 box.
 	r := normalizeSelectionRect(ui.Point{X: 100, Y: 80}, ui.Point{X: 102, Y: 81})

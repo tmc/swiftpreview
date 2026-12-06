@@ -3,13 +3,16 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
+	"image"
 	"image/png"
+	"io"
 	"log"
 	"math"
 	"os"
@@ -28,8 +31,11 @@ import (
 )
 
 const (
-	defaultCursorTTL = 15 * time.Second
-	maxAgentIDLen    = 64
+	defaultCursorTTL       = 15 * time.Second
+	maxAgentIDLen          = 64
+	maxPNGSizeCacheEntries = 512
+	maxThumbCacheEntries   = 256
+	maxGridThumbPx         = 768
 )
 
 // validateAgentID checks that an agent_id is safe and well-formed:
@@ -190,10 +196,17 @@ type galleryWindow struct {
 	tilesPersistPath string
 	lastImgRect      [4]float64
 	refreshCh        chan struct{}
+	refreshStop      chan struct{}
+	refreshDone      chan struct{}
 	bundles          map[string]*preview.Bundle
 	bundleErrs       map[string]error
 	bundleLoading    map[string]bool
 	dylibLoader      func(string) (*preview.Bundle, error)
+
+	thumbMu    sync.Mutex
+	thumbDir   string
+	thumbSeq   uint64
+	thumbCache map[string]thumbCacheEntry
 
 	// Cached snapshots read by ctlStatus() without hopping to the macOS main thread.
 	snapFocused string
@@ -223,6 +236,7 @@ func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
 		bundleErrs:    make(map[string]error),
 		bundleLoading: make(map[string]bool),
 		dylibLoader:   preview.LoadDylib,
+		thumbCache:    make(map[string]thumbCacheEntry),
 		snapDark:      dark,
 		revision:      ui.NewState[int64](0),
 		darkMode:      ui.NewState(dark),
@@ -458,22 +472,120 @@ func (g *galleryWindow) loadLiveEntry(t GalleryTile) (*preview.Entry, bool) {
 }
 
 func (g *galleryWindow) enableAsyncRefresh() {
-	g.refreshCh = make(chan struct{}, 1)
+	g.mu.Lock()
+	if g.refreshCh != nil {
+		g.mu.Unlock()
+		return
+	}
+	ch := make(chan struct{}, 1)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	g.refreshCh = ch
+	g.refreshStop = stop
+	g.refreshDone = done
+	g.mu.Unlock()
+
 	go func() {
-		for range g.refreshCh {
-			g.revision.Update(func(v int64) int64 { return v + 1 })
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ch:
+				g.revision.Update(func(v int64) int64 { return v + 1 })
+			}
 		}
 	}()
 }
 
+// Close stops background refresh goroutines and deletes any generated grid
+// thumbnail cache files owned by this gallery window. Close is idempotent.
+func (g *galleryWindow) Close() {
+	g.mu.Lock()
+	stop := g.refreshStop
+	done := g.refreshDone
+	g.refreshStop = nil
+	g.refreshDone = nil
+	g.refreshCh = nil
+	g.mu.Unlock()
+
+	if stop != nil {
+		close(stop)
+		if done != nil {
+			<-done
+		}
+	}
+	g.clearThumbCache()
+}
+
 func (g *galleryWindow) notifyRefresh() {
-	if g.refreshCh == nil {
+	g.mu.RLock()
+	ch := g.refreshCh
+	g.mu.RUnlock()
+	if ch == nil {
 		g.revision.Update(func(v int64) int64 { return v + 1 })
 		return
 	}
 	select {
-	case g.refreshCh <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
+	}
+}
+
+// pruneUnreferencedBundlesLocked deletes cached preview bundles and load errors
+// whose dylib path is no longer referenced by any active tile. Caller must hold g.mu.
+func (g *galleryWindow) pruneUnreferencedBundlesLocked() {
+	if len(g.bundles) == 0 && len(g.bundleErrs) == 0 {
+		return
+	}
+	referenced := make(map[string]struct{}, len(g.tiles))
+	for _, t := range g.tiles {
+		if d := strings.TrimSpace(t.DylibPath); d != "" {
+			referenced[d] = struct{}{}
+		}
+	}
+	for d := range g.bundles {
+		if _, ok := referenced[d]; !ok && !g.bundleLoading[d] {
+			delete(g.bundles, d)
+		}
+	}
+	for d := range g.bundleErrs {
+		if _, ok := referenced[d]; !ok && !g.bundleLoading[d] {
+			delete(g.bundleErrs, d)
+		}
+	}
+}
+
+// pruneUnreferencedPNGs evicts cached thumbnails and PNG size metadata for any
+// path in candidates that is no longer referenced by an active tile.
+func (g *galleryWindow) pruneUnreferencedPNGs(candidates []string) {
+	if len(candidates) == 0 {
+		return
+	}
+	g.mu.RLock()
+	referenced := make(map[string]struct{}, len(g.tiles))
+	for _, t := range g.tiles {
+		if p := strings.TrimSpace(t.PNGPath); p != "" {
+			referenced[p] = struct{}{}
+		}
+	}
+	g.mu.RUnlock()
+
+	seen := make(map[string]struct{}, len(candidates))
+	for _, p := range candidates {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		if _, stillUsed := referenced[p]; stillUsed {
+			continue
+		}
+		g.evictThumbnail(p)
+		evictPNGSizeCache(p)
 	}
 }
 
@@ -609,18 +721,24 @@ func (g *galleryWindow) upsertTile(tile GalleryTile) (string, error) {
 
 	g.mu.Lock()
 	action := "inserted"
-	if _, exists := g.tiles[tile.TileID]; exists {
+	var oldPNGs []string
+	if prev, exists := g.tiles[tile.TileID]; exists {
 		action = "updated"
 		if g.changedTiles == nil {
 			g.changedTiles = make(map[string]time.Time)
 		}
 		g.changedTiles[tile.TileID] = tile.UpdatedAt
+		if prev.PNGPath != "" && prev.PNGPath != tile.PNGPath {
+			oldPNGs = append(oldPNGs, prev.PNGPath)
+		}
 	} else {
 		g.order = append(g.order, tile.TileID)
 	}
 	g.tiles[tile.TileID] = cloneTile(tile)
+	g.pruneUnreferencedBundlesLocked()
 	g.mu.Unlock()
 
+	g.pruneUnreferencedPNGs(oldPNGs)
 	if err := g.savePersistedTiles(); err != nil {
 		log.Printf("swiftpreview gallery: persist tiles: %v", err)
 	}
@@ -664,16 +782,22 @@ func (g *galleryWindow) UpsertTilesBatch(tiles []GalleryTile) (int, error) {
 	if g.changedTiles == nil {
 		g.changedTiles = make(map[string]time.Time)
 	}
+	var oldPNGs []string
 	for _, tile := range prepared {
-		if _, exists := g.tiles[tile.TileID]; exists {
+		if prev, exists := g.tiles[tile.TileID]; exists {
 			g.changedTiles[tile.TileID] = tile.UpdatedAt
+			if prev.PNGPath != "" && prev.PNGPath != tile.PNGPath {
+				oldPNGs = append(oldPNGs, prev.PNGPath)
+			}
 		} else {
 			g.order = append(g.order, tile.TileID)
 		}
 		g.tiles[tile.TileID] = tile
 	}
+	g.pruneUnreferencedBundlesLocked()
 	g.mu.Unlock()
 
+	g.pruneUnreferencedPNGs(oldPNGs)
 	if err := g.savePersistedTiles(); err != nil {
 		log.Printf("swiftpreview gallery: persist tiles: %v", err)
 	}
@@ -688,7 +812,8 @@ func (g *galleryWindow) RemoveTile(id string) bool {
 		return false
 	}
 	g.mu.Lock()
-	if _, exists := g.tiles[id]; !exists {
+	prev, exists := g.tiles[id]
+	if !exists {
 		g.mu.Unlock()
 		return false
 	}
@@ -704,8 +829,12 @@ func (g *galleryWindow) RemoveTile(id string) bool {
 	if clearFocus {
 		g.snapFocused = ""
 	}
+	g.pruneUnreferencedBundlesLocked()
 	g.mu.Unlock()
 
+	if prev.PNGPath != "" {
+		g.pruneUnreferencedPNGs([]string{prev.PNGPath})
+	}
 	if clearFocus || g.focusedTile.Peek() == id {
 		g.focusedTile.Set("")
 	}
@@ -725,10 +854,14 @@ func (g *galleryWindow) RemoveTilesByPrefix(prefix string) []string {
 	}
 	g.mu.Lock()
 	var removed []string
+	var oldPNGs []string
 	kept := make([]string, 0, len(g.order))
 	clearFocus := false
 	for _, id := range g.order {
 		if strings.HasPrefix(id, prefix) {
+			if prev, ok := g.tiles[id]; ok && prev.PNGPath != "" {
+				oldPNGs = append(oldPNGs, prev.PNGPath)
+			}
 			delete(g.tiles, id)
 			delete(g.changedTiles, id)
 			removed = append(removed, id)
@@ -741,11 +874,13 @@ func (g *galleryWindow) RemoveTilesByPrefix(prefix string) []string {
 		}
 	}
 	g.order = kept
+	g.pruneUnreferencedBundlesLocked()
 	g.mu.Unlock()
 
 	if len(removed) == 0 {
 		return nil
 	}
+	g.pruneUnreferencedPNGs(oldPNGs)
 	if clearFocus || strings.HasPrefix(g.focusedTile.Peek(), prefix) {
 		g.focusedTile.Set("")
 	}
@@ -870,6 +1005,9 @@ func (g *galleryWindow) submitAnnotation() {
 	}
 
 	if _, err := g.annotations.Add(ann); err != nil {
+		if ann.CropPNGPath != "" {
+			_ = os.Remove(ann.CropPNGPath)
+		}
 		g.status.Set(fmt.Sprintf("Annotation save failed: %v", err))
 		return
 	}
@@ -1109,6 +1247,9 @@ func (g *galleryWindow) ctlAnnotate(ann HumanAnnotation) (ctlResponse, error) {
 		ann.PreviewName = "swiftpreview gallery"
 	}
 	if _, err := g.annotations.Add(ann); err != nil {
+		if ann.CropPNGPath != "" {
+			_ = os.Remove(ann.CropPNGPath)
+		}
 		return ctlResponse{}, err
 	}
 	return g.ctlAnnotations(), nil
@@ -1230,85 +1371,478 @@ func buildGhostCursorsOverlay(cursors []GhostCursor, boxW, boxH float64, imgRect
 type pngSizeCacheEntry struct {
 	modTime time.Time
 	size    int64
+	pxW     int
+	pxH     int
 	ptW     float64
 	ptH     float64
+	usedSeq uint64
 }
 
 var (
-	pngSizeCacheMu sync.RWMutex
-	pngSizeCache   = make(map[string]pngSizeCacheEntry)
+	pngSizeCacheMu  sync.Mutex
+	pngSizeCache    = make(map[string]pngSizeCacheEntry)
+	pngSizeCacheSeq uint64
 )
+
+func evictPNGSizeCache(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	pngSizeCacheMu.Lock()
+	delete(pngSizeCache, path)
+	pngSizeCacheMu.Unlock()
+}
+
+func pngSizeCacheLen() int {
+	pngSizeCacheMu.Lock()
+	n := len(pngSizeCache)
+	pngSizeCacheMu.Unlock()
+	return n
+}
+
+// readPNGHeader parses only the PNG signature, IHDR dimensions, and optional
+// pHYs DPI chunk from r, stopping before IDAT so pixel data is never read.
+func readPNGHeader(r io.Reader) (pxW, pxH int, ptW, ptH float64, ok bool) {
+	const pngSig = "\x89PNG\r\n\x1a\n"
+	br := bufio.NewReaderSize(io.LimitReader(r, 4<<20), 4096)
+
+	var sig [8]byte
+	if _, err := io.ReadFull(br, sig[:]); err != nil || string(sig[:]) != pngSig {
+		return 0, 0, 0, 0, false
+	}
+
+	scaleX, scaleY := 1.0, 1.0
+	var hdr [8]byte
+	var ihdr [13]byte
+	var phys [9]byte
+	var crc [4]byte
+
+	for {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			break
+		}
+		clen := int64(binary.BigEndian.Uint32(hdr[0:4]))
+		ctype := string(hdr[4:8])
+		if clen < 0 || clen > (4<<20) {
+			break
+		}
+		switch ctype {
+		case "IHDR":
+			if clen != 13 {
+				return 0, 0, 0, 0, false
+			}
+			if _, err := io.ReadFull(br, ihdr[:]); err != nil {
+				return 0, 0, 0, 0, false
+			}
+			if _, err := io.ReadFull(br, crc[:]); err != nil {
+				return 0, 0, 0, 0, false
+			}
+			pxW = int(binary.BigEndian.Uint32(ihdr[0:4]))
+			pxH = int(binary.BigEndian.Uint32(ihdr[4:8]))
+			if pxW <= 0 || pxH <= 0 {
+				return 0, 0, 0, 0, false
+			}
+		case "pHYs":
+			if clen == 9 {
+				if _, err := io.ReadFull(br, phys[:]); err != nil {
+					break
+				}
+				if _, err := io.ReadFull(br, crc[:]); err != nil {
+					break
+				}
+				if phys[8] == 1 {
+					ppuX := float64(binary.BigEndian.Uint32(phys[0:4]))
+					ppuY := float64(binary.BigEndian.Uint32(phys[4:8]))
+					if ppuX > 0 {
+						if dpiX := ppuX * 0.0254; dpiX >= 72 {
+							scaleX = dpiX / 72.0
+						}
+					}
+					if ppuY > 0 {
+						if dpiY := ppuY * 0.0254; dpiY >= 72 {
+							scaleY = dpiY / 72.0
+						}
+					}
+				}
+			} else if _, err := io.CopyN(io.Discard, br, clen+4); err != nil {
+				break
+			}
+		case "IDAT", "IEND":
+			if pxW <= 0 || pxH <= 0 {
+				return 0, 0, 0, 0, false
+			}
+			return pxW, pxH, float64(pxW) / scaleX, float64(pxH) / scaleY, true
+		default:
+			if _, err := io.CopyN(io.Discard, br, clen+4); err != nil {
+				break
+			}
+		}
+	}
+	if pxW <= 0 || pxH <= 0 {
+		return 0, 0, 0, 0, false
+	}
+	return pxW, pxH, float64(pxW) / scaleX, float64(pxH) / scaleY, true
+}
+
+func pngDimensions(pngPath string) (pxW, pxH int, ptW, ptH float64, ok bool) {
+	fi, err := os.Stat(pngPath)
+	if err != nil {
+		return 0, 0, 0, 0, false
+	}
+	pngSizeCacheMu.Lock()
+	if ent, hit := pngSizeCache[pngPath]; hit && ent.modTime.Equal(fi.ModTime()) && ent.size == fi.Size() {
+		pngSizeCacheSeq++
+		ent.usedSeq = pngSizeCacheSeq
+		pngSizeCache[pngPath] = ent
+		pngSizeCacheMu.Unlock()
+		return ent.pxW, ent.pxH, ent.ptW, ent.ptH, true
+	}
+	pngSizeCacheMu.Unlock()
+
+	f, err := os.Open(pngPath)
+	if err != nil {
+		return 0, 0, 0, 0, false
+	}
+	pxW, pxH, ptW, ptH, ok = readPNGHeader(f)
+	_ = f.Close()
+	if !ok {
+		return 0, 0, 0, 0, false
+	}
+
+	pngSizeCacheMu.Lock()
+	if _, exists := pngSizeCache[pngPath]; !exists && len(pngSizeCache) >= maxPNGSizeCacheEntries {
+		var oldestKey string
+		var oldestSeq uint64
+		first := true
+		for k, v := range pngSizeCache {
+			if first || v.usedSeq < oldestSeq {
+				oldestKey = k
+				oldestSeq = v.usedSeq
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(pngSizeCache, oldestKey)
+		}
+	}
+	pngSizeCacheSeq++
+	pngSizeCache[pngPath] = pngSizeCacheEntry{
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+		pxW:     pxW,
+		pxH:     pxH,
+		ptW:     ptW,
+		ptH:     ptH,
+		usedSeq: pngSizeCacheSeq,
+	}
+	pngSizeCacheMu.Unlock()
+	return pxW, pxH, ptW, ptH, true
+}
 
 // pngPointSize reads a PNG's IHDR dimensions and optional pHYs DPI chunk to
 // match NSImage's intrinsic point size on macOS (72 pt/in), caching by
 // (path, mtime, size) so SwiftUI redraws avoid repeated disk reads.
 func pngPointSize(pngPath string) (ptW, ptH float64, ok bool) {
-	fi, err := os.Stat(pngPath)
-	if err != nil {
-		return 0, 0, false
-	}
-	pngSizeCacheMu.RLock()
-	if ent, hit := pngSizeCache[pngPath]; hit && ent.modTime.Equal(fi.ModTime()) && ent.size == fi.Size() {
-		pngSizeCacheMu.RUnlock()
-		return ent.ptW, ent.ptH, true
-	}
-	pngSizeCacheMu.RUnlock()
+	_, _, ptW, ptH, ok = pngDimensions(pngPath)
+	return ptW, ptH, ok
+}
 
-	data, err := os.ReadFile(pngPath)
-	if err != nil || len(data) < 33 {
-		return 0, 0, false
+type thumbCacheEntry struct {
+	modTime   time.Time
+	size      int64
+	thumbPath string
+	owned     bool
+	usedSeq   uint64
+}
+
+func (g *galleryWindow) ensureThumbDirLocked() (string, error) {
+	if g.thumbDir != "" {
+		return g.thumbDir, nil
 	}
-	f, err := os.Open(pngPath)
+	dir, err := os.MkdirTemp("", "swiftpreview-thumbs-*")
 	if err != nil {
-		return 0, 0, false
+		return "", err
 	}
-	cfg, cfgErr := png.DecodeConfig(f)
+	g.thumbDir = dir
+	return dir, nil
+}
+
+func (g *galleryWindow) evictThumbnail(srcPath string) {
+	srcPath = strings.TrimSpace(srcPath)
+	if srcPath == "" {
+		return
+	}
+	g.thumbMu.Lock()
+	ent, ok := g.thumbCache[srcPath]
+	if ok {
+		delete(g.thumbCache, srcPath)
+	}
+	g.thumbMu.Unlock()
+	if ok && ent.owned && ent.thumbPath != "" {
+		_ = os.Remove(ent.thumbPath)
+		evictPNGSizeCache(ent.thumbPath)
+	}
+}
+
+func (g *galleryWindow) clearThumbCache() {
+	g.thumbMu.Lock()
+	old := g.thumbCache
+	dir := g.thumbDir
+	g.thumbCache = make(map[string]thumbCacheEntry)
+	g.thumbDir = ""
+	g.thumbMu.Unlock()
+
+	for _, ent := range old {
+		if ent.owned && ent.thumbPath != "" {
+			evictPNGSizeCache(ent.thumbPath)
+		}
+	}
+	if dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
+func (g *galleryWindow) thumbCacheLen() int {
+	g.thumbMu.Lock()
+	n := len(g.thumbCache)
+	g.thumbMu.Unlock()
+	return n
+}
+
+// thumbnailPath returns a downsampled thumbnail PNG path for grid cards keyed
+// by (srcPath, mtime, size), avoiding full-resolution 2x Retina ImageIO
+// allocations for every card in the gallery grid.
+func (g *galleryWindow) thumbnailPath(srcPath string) string {
+	srcPath = strings.TrimSpace(srcPath)
+	if srcPath == "" {
+		return ""
+	}
+	fi, err := os.Stat(srcPath)
+	if err != nil {
+		return srcPath
+	}
+
+	g.thumbMu.Lock()
+	if g.thumbCache == nil {
+		g.thumbCache = make(map[string]thumbCacheEntry)
+	}
+	if ent, hit := g.thumbCache[srcPath]; hit && ent.modTime.Equal(fi.ModTime()) && ent.size == fi.Size() {
+		g.thumbSeq++
+		ent.usedSeq = g.thumbSeq
+		g.thumbCache[srcPath] = ent
+		path := ent.thumbPath
+		owned := ent.owned
+		g.thumbMu.Unlock()
+		if !owned {
+			return path
+		}
+		if _, sErr := os.Stat(path); sErr == nil {
+			return path
+		}
+		// Regenerate below if the cached temp file disappeared.
+	} else {
+		g.thumbMu.Unlock()
+	}
+
+	pxW, pxH, _, _, ok := pngDimensions(srcPath)
+	if !ok || (pxW <= maxGridThumbPx && pxH <= maxGridThumbPx) {
+		var oldOwned string
+		g.thumbMu.Lock()
+		if prev, exists := g.thumbCache[srcPath]; exists && prev.owned {
+			oldOwned = prev.thumbPath
+		}
+		evicted := g.evictOldestThumbLocked(srcPath)
+		g.thumbSeq++
+		g.thumbCache[srcPath] = thumbCacheEntry{
+			modTime:   fi.ModTime(),
+			size:      fi.Size(),
+			thumbPath: srcPath,
+			owned:     false,
+			usedSeq:   g.thumbSeq,
+		}
+		g.thumbMu.Unlock()
+		if oldOwned != "" {
+			_ = os.Remove(oldOwned)
+			evictPNGSizeCache(oldOwned)
+		}
+		if evicted != "" {
+			_ = os.Remove(evicted)
+			evictPNGSizeCache(evicted)
+		}
+		return srcPath
+	}
+
+	g.thumbMu.Lock()
+	dir, dirErr := g.ensureThumbDirLocked()
+	g.thumbSeq++
+	seq := g.thumbSeq
+	g.thumbMu.Unlock()
+	if dirErr != nil {
+		return srcPath
+	}
+
+	outPath := filepath.Join(dir, fmt.Sprintf("thumb-%d.png", seq))
+	if err := writeDownsampledPNG(srcPath, outPath, maxGridThumbPx); err != nil {
+		_ = os.Remove(outPath)
+		return srcPath
+	}
+
+	var oldOwned string
+	g.thumbMu.Lock()
+	if prev, exists := g.thumbCache[srcPath]; exists && prev.owned && prev.thumbPath != outPath {
+		oldOwned = prev.thumbPath
+	}
+	evicted := g.evictOldestThumbLocked(srcPath)
+	g.thumbSeq++
+	g.thumbCache[srcPath] = thumbCacheEntry{
+		modTime:   fi.ModTime(),
+		size:      fi.Size(),
+		thumbPath: outPath,
+		owned:     true,
+		usedSeq:   g.thumbSeq,
+	}
+	g.thumbMu.Unlock()
+
+	if oldOwned != "" {
+		_ = os.Remove(oldOwned)
+		evictPNGSizeCache(oldOwned)
+	}
+	if evicted != "" {
+		_ = os.Remove(evicted)
+		evictPNGSizeCache(evicted)
+	}
+	return outPath
+}
+
+func (g *galleryWindow) evictOldestThumbLocked(incomingKey string) string {
+	if _, exists := g.thumbCache[incomingKey]; exists || len(g.thumbCache) < maxThumbCacheEntries {
+		return ""
+	}
+	var oldestKey string
+	var oldestSeq uint64
+	first := true
+	for k, v := range g.thumbCache {
+		if first || v.usedSeq < oldestSeq {
+			oldestKey = k
+			oldestSeq = v.usedSeq
+			first = false
+		}
+	}
+	if oldestKey == "" {
+		return ""
+	}
+	ent := g.thumbCache[oldestKey]
+	delete(g.thumbCache, oldestKey)
+	if ent.owned {
+		return ent.thumbPath
+	}
+	return ""
+}
+
+// writeDownsampledPNG decodes srcPath and writes an aspect-preserving box-filtered
+// PNG whose longest dimension is at most maxEdge pixels.
+func writeDownsampledPNG(srcPath, dstPath string, maxEdge int) error {
+	f, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	src, err := png.Decode(f)
 	_ = f.Close()
-	if cfgErr != nil || cfg.Width <= 0 || cfg.Height <= 0 {
-		return 0, 0, false
+	if err != nil {
+		return err
 	}
-	scaleX, scaleY := 1.0, 1.0
-	// Scan PNG chunks for pHYs (length[4] + type[4] + data[len] + crc[4]).
-	for off := 8; off+12 <= len(data); {
-		clen := int(binary.BigEndian.Uint32(data[off : off+4]))
-		ctype := string(data[off+4 : off+8])
-		next := off + 12 + clen
-		if clen < 0 || next > len(data) {
-			break
+
+	b := src.Bounds()
+	srcW, srcH := b.Dx(), b.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return errors.New("empty png")
+	}
+
+	dstW, dstH := srcW, srcH
+	if srcW >= srcH && srcW > maxEdge {
+		dstW = maxEdge
+		dstH = max(1, int(math.Round(float64(srcH)*float64(maxEdge)/float64(srcW))))
+	} else if srcH > maxEdge {
+		dstH = maxEdge
+		dstW = max(1, int(math.Round(float64(srcW)*float64(maxEdge)/float64(srcH))))
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	srcRGBA, isRGBA := src.(*image.RGBA)
+	srcNRGBA, isNRGBA := src.(*image.NRGBA)
+	for y := 0; y < dstH; y++ {
+		sy0 := b.Min.Y + y*srcH/dstH
+		sy1 := b.Min.Y + (y+1)*srcH/dstH
+		if sy1 <= sy0 {
+			sy1 = min(b.Max.Y, sy0+1)
 		}
-		if ctype == "pHYs" && clen == 9 && data[off+8+8] == 1 {
-			ppuX := float64(binary.BigEndian.Uint32(data[off+8 : off+12]))
-			ppuY := float64(binary.BigEndian.Uint32(data[off+12 : off+16]))
-			if ppuX > 0 {
-				dpiX := ppuX * 0.0254
-				if dpiX >= 72 {
-					scaleX = dpiX / 72.0
+		dstRowOff := y * dst.Stride
+		for x := 0; x < dstW; x++ {
+			sx0 := b.Min.X + x*srcW/dstW
+			sx1 := b.Min.X + (x+1)*srcW/dstW
+			if sx1 <= sx0 {
+				sx1 = min(b.Max.X, sx0+1)
+			}
+			var rSum, gSum, bSum, aSum, count uint64
+			switch {
+			case isRGBA:
+				for sy := sy0; sy < sy1; sy++ {
+					rowOff := (sy - b.Min.Y) * srcRGBA.Stride
+					for sx := sx0; sx < sx1; sx++ {
+						off := rowOff + (sx-b.Min.X)*4
+						rSum += uint64(srcRGBA.Pix[off])
+						gSum += uint64(srcRGBA.Pix[off+1])
+						bSum += uint64(srcRGBA.Pix[off+2])
+						aSum += uint64(srcRGBA.Pix[off+3])
+						count++
+					}
+				}
+			case isNRGBA:
+				for sy := sy0; sy < sy1; sy++ {
+					rowOff := (sy - b.Min.Y) * srcNRGBA.Stride
+					for sx := sx0; sx < sx1; sx++ {
+						off := rowOff + (sx-b.Min.X)*4
+						rSum += uint64(srcNRGBA.Pix[off])
+						gSum += uint64(srcNRGBA.Pix[off+1])
+						bSum += uint64(srcNRGBA.Pix[off+2])
+						aSum += uint64(srcNRGBA.Pix[off+3])
+						count++
+					}
+				}
+			default:
+				for sy := sy0; sy < sy1; sy++ {
+					for sx := sx0; sx < sx1; sx++ {
+						r, g, bl, a := src.At(sx, sy).RGBA()
+						rSum += uint64(r >> 8)
+						gSum += uint64(g >> 8)
+						bSum += uint64(bl >> 8)
+						aSum += uint64(a >> 8)
+						count++
+					}
 				}
 			}
-			if ppuY > 0 {
-				dpiY := ppuY * 0.0254
-				if dpiY >= 72 {
-					scaleY = dpiY / 72.0
-				}
+			if count > 0 {
+				off := dstRowOff + x*4
+				dst.Pix[off] = uint8(rSum / count)
+				dst.Pix[off+1] = uint8(gSum / count)
+				dst.Pix[off+2] = uint8(bSum / count)
+				dst.Pix[off+3] = uint8(aSum / count)
 			}
-			break
 		}
-		if ctype == "IDAT" || ctype == "IEND" {
-			break
-		}
-		off = next
 	}
-	ptW = float64(cfg.Width) / scaleX
-	ptH = float64(cfg.Height) / scaleY
-	pngSizeCacheMu.Lock()
-	pngSizeCache[pngPath] = pngSizeCacheEntry{
-		modTime: fi.ModTime(),
-		size:    fi.Size(),
-		ptW:     ptW,
-		ptH:     ptH,
+
+	out, err := os.Create(dstPath)
+	if err != nil {
+		return err
 	}
-	pngSizeCacheMu.Unlock()
-	return ptW, ptH, true
+	enc := png.Encoder{CompressionLevel: png.BestSpeed}
+	if err := enc.Encode(out, dst); err != nil {
+		_ = out.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return out.Close()
 }
 
 // scaledImageViewWithRect loads pngPath via ui.ImageFromFile and aspect-fits it
@@ -1688,7 +2222,8 @@ func (g *galleryWindow) tileCardView(t GalleryTile, dark, liveOn bool, cardBg, c
 
 	var thumb ui.View
 	var imgRect [4]float64
-	thumb, imgRect = scaledImageViewWithRect(t.PNGPath, thumbW, thumbH, dark)
+	thumbPath := g.thumbnailPath(t.PNGPath)
+	thumb, imgRect = scaledImageViewWithRect(thumbPath, thumbW, thumbH, dark)
 	if len(cursors) > 0 {
 		thumb = thumb.OverlayAligned(buildGhostCursorsOverlay(cursors, thumbW, thumbH, imgRect), ui.AlignTopLeading)
 	}
@@ -2232,6 +2767,7 @@ func runGallery(args []string) error {
 			}
 		}
 		win.enableAsyncRefresh()
+		defer win.Close()
 		var ctlSrv *ctlServer
 		if s, err := startCtlServer(sockPath, updateLatest, win); err != nil {
 			log.Printf("swiftpreview gallery ctl server: %v", err)
@@ -2257,6 +2793,7 @@ func runGallery(args []string) error {
 					continue
 				}
 				log.Printf("swiftpreview gallery: exiting on %v", sig)
+				win.Close()
 				if ctlSrv != nil {
 					_ = ctlSrv.Close()
 				}

@@ -109,13 +109,24 @@ func (s *annotationStore) Latest() (HumanAnnotation, bool) {
 	return item, true
 }
 
-// Clear removes all stored annotations and persists an empty JSON array.
+// Clear removes all stored annotations, deletes any generated crop PNG files
+// they referenced, and persists an empty JSON array.
 func (s *annotationStore) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	var crops []string
+	for _, item := range s.items {
+		if item.CropPNGPath != "" {
+			crops = append(crops, item.CropPNGPath)
+		}
+	}
 	s.items = nil
-	return writeAnnotationsAtomic(s.persistPath, []HumanAnnotation{})
+	err := writeAnnotationsAtomic(s.persistPath, []HumanAnnotation{})
+	for _, p := range crops {
+		_ = os.Remove(p)
+	}
+	return err
 }
 
 func writeAnnotationsAtomic(path string, items []HumanAnnotation) error {
