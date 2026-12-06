@@ -5,7 +5,9 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,8 @@ import (
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
+
+const defaultWorkerMaxDylibs = 16
 
 type workerAction struct {
 	Kind       string  `json:"kind"`
@@ -90,58 +94,69 @@ type workerResponse struct {
 	GraphProfile       *ui.GraphProfile        `json:"graph_profile,omitempty"`
 	Frames             []workerFrameResult     `json:"frames,omitempty"`
 	Previews           []mcpserver.PreviewInfo `json:"previews,omitempty"`
+	LoadedDylibs       int                     `json:"loaded_dylibs,omitempty"`
+	Recycle            bool                    `json:"recycle,omitempty"`
 }
 
 // runWorker runs a persistent crash-isolated NDJSON render worker inside
 // ui.Main so AppKit and SwiftUI stay warm across repeated render requests.
-func runWorker(_ []string) error {
+func runWorker(args []string) error {
+	fs := flag.NewFlagSet("_worker", flag.ContinueOnError)
+	maxDylibs := fs.Int("max-dylibs", defaultWorkerMaxDylibs, "signal worker recycle after this many unique dylibs are loaded (0 = unlimited)")
+	_ = fs.Parse(args)
+
 	var retErr error
 	ui.Main(func() {
-		bundles := make(map[string]*preview.Bundle)
-		loadBundle := func(dylibPath string) (*preview.Bundle, error) {
-			if dylibPath == "" {
-				return nil, fmt.Errorf("dylib_path is required")
-			}
-			if b, ok := bundles[dylibPath]; ok {
-				return b, nil
-			}
-			b, err := preview.LoadDylib(dylibPath)
-			if err != nil {
-				return nil, err
-			}
-			bundles[dylibPath] = b
-			return b, nil
-		}
-
-		enc := json.NewEncoder(stdout)
-		scanner := bufio.NewScanner(os.Stdin)
-		scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			var req workerRequest
-			if err := json.Unmarshal([]byte(line), &req); err != nil {
-				_ = enc.Encode(workerResponse{OK: false, Error: fmt.Sprintf("decode request: %v", err)})
-				continue
-			}
-			if req.Op == "quit" {
-				_ = enc.Encode(workerResponse{OK: true})
-				return
-			}
-			resp := handleWorkerRequest(req, loadBundle)
-			if err := enc.Encode(resp); err != nil {
-				retErr = err
-				return
-			}
-		}
-		if err := scanner.Err(); err != nil {
-			retErr = err
-		}
+		retErr = runWorkerLoop(os.Stdin, stdout, preview.LoadDylib, *maxDylibs)
 	})
 	return retErr
+}
+
+func runWorkerLoop(in io.Reader, out io.Writer, loader func(string) (*preview.Bundle, error), maxDylibs int) error {
+	bundles := make(map[string]*preview.Bundle)
+	loadBundle := func(dylibPath string) (*preview.Bundle, error) {
+		if dylibPath == "" {
+			return nil, fmt.Errorf("dylib_path is required")
+		}
+		if b, ok := bundles[dylibPath]; ok {
+			return b, nil
+		}
+		b, err := loader(dylibPath)
+		if err != nil {
+			return nil, err
+		}
+		bundles[dylibPath] = b
+		return b, nil
+	}
+
+	enc := json.NewEncoder(out)
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
+
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var req workerRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			_ = enc.Encode(workerResponse{OK: false, Error: fmt.Sprintf("decode request: %v", err)})
+			continue
+		}
+		if req.Op == "quit" {
+			_ = enc.Encode(workerResponse{OK: true, LoadedDylibs: len(bundles)})
+			return nil
+		}
+		resp := handleWorkerRequest(req, loadBundle)
+		resp.LoadedDylibs = len(bundles)
+		if maxDylibs > 0 && len(bundles) >= maxDylibs {
+			resp.Recycle = true
+		}
+		if err := enc.Encode(resp); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
 }
 
 func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bundle, error)) workerResponse {

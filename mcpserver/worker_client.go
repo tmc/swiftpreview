@@ -93,23 +93,32 @@ type workerResp struct {
 	GraphProfile       *ui.GraphProfile       `json:"graph_profile,omitempty"`
 	Frames             []workerFrameResp      `json:"frames,omitempty"`
 	Previews           []PreviewInfo          `json:"previews,omitempty"`
+	LoadedDylibs       int                    `json:"loaded_dylibs,omitempty"`
+	Recycle            bool                   `json:"recycle,omitempty"`
 }
+
+const defaultWorkerMaxDylibs = 16
 
 var errWorkerUnsupported = errors.New("worker subcommand unsupported")
 
 // persistentWorker manages one warm crash-isolated `<exe> _worker` child
 // process communicating over NDJSON stdin/stdout. If the child crashes
 // (e.g., SIGTRAP from SwiftUI/Charts), the crash is reported cleanly and the
-// next call transparently starts a fresh worker.
+// next call transparently starts a fresh worker. Because Swift dylibs cannot
+// be safely dlclose'd on macOS, the worker is recycled cleanly once it has
+// loaded maxDylibs unique dylibs.
 type persistentWorker struct {
-	exe string
+	exe       string
+	maxDylibs int
 
-	mu          sync.Mutex
-	cmd         *exec.Cmd
-	stdin       io.WriteCloser
-	stdout      *bufio.Reader
-	stderrBuf   *lockedBuffer
-	unsupported bool
+	mu           sync.Mutex
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	stdout       *bufio.Reader
+	stderrBuf    *lockedBuffer
+	loadedDylibs map[string]struct{}
+	recycles     int
+	unsupported  bool
 }
 
 type lockedBuffer struct {
@@ -140,7 +149,11 @@ func (b *lockedBuffer) Reset() {
 }
 
 func newPersistentWorker(exe string) *persistentWorker {
-	return &persistentWorker{exe: exe}
+	return &persistentWorker{
+		exe:          exe,
+		maxDylibs:    defaultWorkerMaxDylibs,
+		loadedDylibs: make(map[string]struct{}),
+	}
 }
 
 func (w *persistentWorker) ensureStartedLocked() error {
@@ -191,6 +204,7 @@ func (w *persistentWorker) resetLocked() (waitErr error, stderrTail string) {
 		w.cmd = nil
 	}
 	w.stdout = nil
+	clear(w.loadedDylibs)
 	if w.stderrBuf != nil {
 		if s := w.stderrBuf.String(); s != "" {
 			stderrTail = s
@@ -211,6 +225,13 @@ func isWorkerUnsupportedStderr(stderrTail string) bool {
 func (w *persistentWorker) Call(ctx context.Context, req workerReq) (workerResp, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	if w.cmd != nil && req.DylibPath != "" && w.maxDylibs > 0 {
+		if _, loaded := w.loadedDylibs[req.DylibPath]; !loaded && len(w.loadedDylibs) >= w.maxDylibs {
+			w.closeLocked()
+			w.recycles++
+		}
+	}
 
 	if err := w.ensureStartedLocked(); err != nil {
 		return workerResp{}, err
@@ -272,6 +293,16 @@ func (w *persistentWorker) Call(ctx context.Context, req workerReq) (workerResp,
 			}
 			return resp, errors.New("worker returned failure without message")
 		}
+		if req.DylibPath != "" {
+			if w.loadedDylibs == nil {
+				w.loadedDylibs = make(map[string]struct{})
+			}
+			w.loadedDylibs[req.DylibPath] = struct{}{}
+		}
+		if resp.Recycle && (w.maxDylibs <= 0 || resp.LoadedDylibs > w.maxDylibs) {
+			w.closeLocked()
+			w.recycles++
+		}
 		return resp, nil
 	}
 }
@@ -280,6 +311,11 @@ func (w *persistentWorker) Call(ctx context.Context, req workerReq) (workerResp,
 func (w *persistentWorker) Close() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	w.closeLocked()
+}
+
+func (w *persistentWorker) closeLocked() {
+	clear(w.loadedDylibs)
 	if w.cmd == nil {
 		return
 	}

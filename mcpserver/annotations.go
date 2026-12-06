@@ -117,15 +117,34 @@ func (st *state) handleResourceSubscribe(_ context.Context, req *mcp.SubscribeRe
 	}
 	st.annMu.Lock()
 	defer st.annMu.Unlock()
-	st.annSubscribers++
+	if st.annClosed {
+		return nil
+	}
+	if req.Session != nil {
+		if st.annSessions == nil {
+			st.annSessions = make(map[*mcp.ServerSession]struct{})
+		}
+		if _, exists := st.annSessions[req.Session]; !exists {
+			st.annSessions[req.Session] = struct{}{}
+			sess := req.Session
+			go func() {
+				_ = sess.Wait()
+				st.removeAnnotationSubscriber(sess)
+			}()
+		}
+	} else {
+		st.annAnonSubs++
+	}
 	if st.annWatchStop == nil {
 		stop := make(chan struct{})
+		done := make(chan struct{})
 		st.annWatchStop = stop
+		st.annWatchDone = done
 		poll := st.annPollPeriod
 		if poll <= 0 {
 			poll = 500 * time.Millisecond
 		}
-		go st.watchAnnotationsFile(stop, poll)
+		go st.watchAnnotationsFile(stop, done, poll)
 	}
 	return nil
 }
@@ -134,19 +153,49 @@ func (st *state) handleResourceUnsubscribe(_ context.Context, req *mcp.Unsubscri
 	if req == nil || req.Params == nil || req.Params.URI != humanSelectionResourceURI {
 		return nil
 	}
-	st.annMu.Lock()
-	defer st.annMu.Unlock()
-	if st.annSubscribers > 0 {
-		st.annSubscribers--
-	}
-	if st.annSubscribers == 0 && st.annWatchStop != nil {
-		close(st.annWatchStop)
-		st.annWatchStop = nil
-	}
+	st.removeAnnotationSubscriber(req.Session)
 	return nil
 }
 
-func (st *state) watchAnnotationsFile(stop <-chan struct{}, poll time.Duration) {
+func (st *state) removeAnnotationSubscriber(sess *mcp.ServerSession) {
+	st.annMu.Lock()
+	if sess != nil {
+		delete(st.annSessions, sess)
+	} else if st.annAnonSubs > 0 {
+		st.annAnonSubs--
+	}
+	var stop chan struct{}
+	if len(st.annSessions) == 0 && st.annAnonSubs == 0 && st.annWatchStop != nil {
+		stop = st.annWatchStop
+		st.annWatchStop = nil
+		st.annWatchDone = nil
+	}
+	st.annMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+func (st *state) stopAnnotationWatcher() {
+	st.annMu.Lock()
+	st.annClosed = true
+	clear(st.annSessions)
+	st.annAnonSubs = 0
+	stop := st.annWatchStop
+	done := st.annWatchDone
+	st.annWatchStop = nil
+	st.annWatchDone = nil
+	st.annMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func (st *state) watchAnnotationsFile(stop <-chan struct{}, done chan<- struct{}, poll time.Duration) {
+	defer close(done)
 	path := st.annotationsPath()
 	var lastMod time.Time
 	var lastSize int64

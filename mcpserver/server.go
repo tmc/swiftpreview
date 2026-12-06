@@ -77,6 +77,9 @@ type Options struct {
 	// during dlopen, static initialization, or rendering so crashes return tool
 	// errors instead of killing the server.
 	RenderWorkerExe string
+	// WorkerMaxDylibs caps how many unique dylibs the persistent _worker
+	// process loads before being recycled cleanly (0 uses the default of 16).
+	WorkerMaxDylibs int
 	// AnnotationsPath overrides the path to swiftpreview-annotations.json read
 	// by the preview://live/human-selection resource and include_annotations.
 	AnnotationsPath string
@@ -146,13 +149,17 @@ func (d *MainDispatcher) Stop() {
 	d.once.Do(func() { close(d.done) })
 }
 
+const defaultMaxCachedBundles = 32
+
 type cachedBundle struct {
 	contentHash string
 	dylibPath   string
 	moduleName  string
+	sourceFiles []string
 	previews    []PreviewInfo
 	bundle      *preview.Bundle
 	reloadSeq   int64
+	accessSeq   uint64
 }
 
 type compiledBundle struct {
@@ -168,17 +175,92 @@ type compileListWorkerResult struct {
 	Previews   []PreviewInfo `json:"previews"`
 }
 
-type state struct {
-	opts    Options
-	server  *mcp.Server
-	mu      sync.Mutex
-	bundles map[string]*cachedBundle
-	worker  *persistentWorker
+// Server wraps an MCP server with lifecycle cleanup for its persistent
+// render worker and background annotation watchers.
+type Server struct {
+	*mcp.Server
+	st *state
+}
 
-	annMu          sync.Mutex
-	annSubscribers int
-	annWatchStop   chan struct{}
-	annPollPeriod  time.Duration
+// Close stops background annotation watchers, releases cached bundle metadata,
+// and shuts down the persistent render worker process if running.
+// It is safe to call multiple times.
+func (s *Server) Close() error {
+	if s == nil || s.st == nil {
+		return nil
+	}
+	return s.st.close()
+}
+
+type state struct {
+	opts             Options
+	server           *mcp.Server
+	mu               sync.Mutex
+	bundles          map[string]*cachedBundle
+	bundleAccessSeq  uint64
+	maxCachedBundles int
+	worker           *persistentWorker
+
+	annMu         sync.Mutex
+	annSessions   map[*mcp.ServerSession]struct{}
+	annAnonSubs   int
+	annWatchStop  chan struct{}
+	annWatchDone  chan struct{}
+	annPollPeriod time.Duration
+	annClosed     bool
+}
+
+func (st *state) close() error {
+	st.stopAnnotationWatcher()
+	if st.worker != nil {
+		st.worker.Close()
+	}
+	st.mu.Lock()
+	clear(st.bundles)
+	st.mu.Unlock()
+	return nil
+}
+
+func (st *state) pruneBundlesLocked(keepKey string) {
+	// Drop entries whose source files have been removed from disk.
+	for k, e := range st.bundles {
+		if k == keepKey || e == nil || len(e.sourceFiles) == 0 {
+			continue
+		}
+		for _, f := range e.sourceFiles {
+			if _, err := os.Stat(f); os.IsNotExist(err) {
+				delete(st.bundles, k)
+				break
+			}
+		}
+	}
+	limit := st.maxCachedBundles
+	if limit <= 0 {
+		limit = defaultMaxCachedBundles
+	}
+	for len(st.bundles) > limit {
+		var oldestKey string
+		var oldestSeq uint64
+		first := true
+		for k, e := range st.bundles {
+			if k == keepKey {
+				continue
+			}
+			var seq uint64
+			if e != nil {
+				seq = e.accessSeq
+			}
+			if first || seq < oldestSeq {
+				first = false
+				oldestKey = k
+				oldestSeq = seq
+			}
+		}
+		if first {
+			break
+		}
+		delete(st.bundles, oldestKey)
+	}
 }
 
 type bundleCompileOpts struct {
@@ -267,7 +349,9 @@ func (p *progressNotifier) start(ctx context.Context, msg string) func(finalMsg 
 // embedded skills registered as MCP prompts, resources, and tools.
 // It declares the MCP Skills extension, whose methods are answered by
 // [SkillsTransport]; serve it over a transport wrapped with that function.
-func NewServer(opts Options) *mcp.Server {
+// Callers should defer [Server.Close] to stop background watchers and any
+// persistent render worker process.
+func NewServer(opts Options) *Server {
 	if opts.Name == "" {
 		opts.Name = "swiftpreview"
 	}
@@ -279,12 +363,16 @@ func NewServer(opts Options) *mcp.Server {
 	}
 
 	st := &state{
-		opts:          opts,
-		bundles:       make(map[string]*cachedBundle),
-		annPollPeriod: 500 * time.Millisecond,
+		opts:             opts,
+		bundles:          make(map[string]*cachedBundle),
+		maxCachedBundles: defaultMaxCachedBundles,
+		annPollPeriod:    500 * time.Millisecond,
 	}
 	if opts.RenderWorkerExe != "" {
 		st.worker = newPersistentWorker(opts.RenderWorkerExe)
+		if opts.WorkerMaxDylibs > 0 {
+			st.worker.maxDylibs = opts.WorkerMaxDylibs
+		}
 	}
 
 	caps := &mcp.ServerCapabilities{
@@ -322,7 +410,7 @@ func NewServer(opts Options) *mcp.Server {
 		}
 		s.AddReceivingMiddleware(st.axScope, st.axMainThread, st.deferAXTools)
 	}
-	return s
+	return &Server{Server: s, st: st}
 }
 
 func (st *state) runOnMain(fn func()) {
@@ -449,6 +537,8 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 	entry := st.bundles[key]
 	if entry != nil && entry.contentHash == contentHash && entry.dylibPath != "" {
 		if !needsInProcess || entry.bundle != nil {
+			st.bundleAccessSeq++
+			entry.accessSeq = st.bundleAccessSeq
 			return &compiledBundle{
 				dylibPath: entry.dylibPath,
 				previews:  entry.previews,
@@ -480,13 +570,17 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 			for i := range wRes.Previews {
 				wRes.Previews[i].BundleIndex = i
 			}
+			st.bundleAccessSeq++
 			st.bundles[key] = &cachedBundle{
 				contentHash: contentHash,
 				dylibPath:   wRes.DylibPath,
 				moduleName:  wRes.ModuleName,
+				sourceFiles: append(append([]string(nil), sortedFiles...), sortedDeps...),
 				previews:    wRes.Previews,
 				reloadSeq:   seq,
+				accessSeq:   st.bundleAccessSeq,
 			}
+			st.pruneBundlesLocked(key)
 			finishProgress("compile complete")
 			return &compiledBundle{
 				dylibPath: wRes.DylibPath,
@@ -538,14 +632,18 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 		})
 	}
 
+	st.bundleAccessSeq++
 	st.bundles[key] = &cachedBundle{
 		contentHash: contentHash,
 		dylibPath:   b.DylibPath,
 		moduleName:  b.ModuleName,
+		sourceFiles: append(append([]string(nil), sortedFiles...), sortedDeps...),
 		previews:    previews,
 		bundle:      b,
 		reloadSeq:   seq,
+		accessSeq:   st.bundleAccessSeq,
 	}
+	st.pruneBundlesLocked(key)
 	finishProgress("compile complete")
 	return &compiledBundle{
 		dylibPath: b.DylibPath,

@@ -268,6 +268,7 @@ func runMCP(args []string) {
 			RenderWorkerExe: exe,
 			XcodeSkills:     *xcodeSkills,
 		})
+		defer srv.Close()
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
@@ -282,6 +283,7 @@ func runMCP(args []string) {
 
 		disp.Run(ctx)
 		<-done
+		_ = srv.Close()
 		if runErr != nil && !errors.Is(runErr, context.Canceled) {
 			log.Printf("swiftpreview mcp: %v", runErr)
 			os.Exit(1)
@@ -321,6 +323,7 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 			RenderWorkerExe: exe,
 			XcodeSkills:     xcodeSkills,
 		})
+		defer srv.Close()
 
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
@@ -330,6 +333,7 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 				log.Printf("swiftpreview mcp: %v", err)
 			}
 			cancel()
+			_ = srv.Close()
 			if ctlSrv != nil {
 				_ = ctlSrv.Close()
 			}
