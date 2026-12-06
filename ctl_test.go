@@ -4,7 +4,9 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -622,6 +625,31 @@ func TestCtlPingRetryTimeoutAndLogging(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("timeout took too long: %v", elapsed)
+	}
+}
+
+func TestIsTransientCtlErr(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{"eof", io.EOF, true},
+		{"unexpected_eof", io.ErrUnexpectedEOF, true},
+		{"econnreset", syscall.ECONNRESET, true},
+		{"epipe", syscall.EPIPE, true},
+		{"eagain", syscall.EAGAIN, true},
+		{"econnrefused", syscall.ECONNREFUSED, true},
+		{"enotconn", syscall.ENOTCONN, true},
+		{"wrapped_enotconn", &net.OpError{Op: "write", Net: "unix", Err: os.NewSyscallError("write", syscall.ENOTCONN)}, true},
+		{"deadline", os.ErrDeadlineExceeded, false},
+		{"other", errors.New("permanent failure"), false},
+	}
+	for _, tc := range tests {
+		if got := isTransientCtlErr(tc.err); got != tc.want {
+			t.Errorf("isTransientCtlErr(%s) = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }
 

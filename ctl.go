@@ -697,10 +697,13 @@ func isTransientCtlErr(err error) bool {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
+	// On Darwin, writing to a Unix stream socket whose peer closed concurrently
+	// with or right after accept can return ENOTCONN instead of EPIPE/ECONNRESET.
 	return errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EPIPE) ||
 		errors.Is(err, syscall.EAGAIN) ||
-		errors.Is(err, syscall.ECONNREFUSED)
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ENOTCONN)
 }
 
 func sendCtlRequest(socketPath string, req ctlRequest) (ctlResponse, error) {
