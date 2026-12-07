@@ -71,6 +71,7 @@ Check every rendered PNG against these criteria before calling a view done:
 - **Spacing and alignment**: consistent outer padding, balanced vertical rhythm, aligned baselines across rows and legends.
 - **Light and dark parity**: backgrounds, card borders, gridlines, and secondary labels remain legible in both `.light` and `.dark` color schemes.
 - **Data fidelity**: chart scales, baselines, legends, and units match the plotted values without misleading truncation.
+- **Motivated UI / restraint**: no tracked ALL-CAPS eyebrows above clear headers, no pulsing dots or `LIVE`/`ACTIVE`/`READY` pills on healthy states, no unprovoked indigo/purple glow gradients, no nested card-in-card chrome, no emojis in controls or headings, and plain literal copy.
 
 ## Fast-cycle habits
 

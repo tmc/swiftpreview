@@ -181,3 +181,14 @@ Build every chart card with a clear top-to-bottom rhythm:
 - Set `.chartYScale(domain:)` with ~10% headroom so peaks and point caps never touch or clip against the top border.
 - Format large numbers compactly (`.formatted(.number.notation(.compactName))`) and dates concisely (`.dateTime.hour()`, `.dateTime.weekday(.abbreviated)`).
 - Add small outer `.padding()` and `.chartPlotStyle { $0.padding(.trailing, 4) }` when trailing labels or right-edge marks sit close to the card edge.
+
+## Motivated UI / Restraint
+
+Every visual element in a chart card should earn its pixels by communicating state or guiding action. Avoid common decorative clutter:
+
+- **No redundant eyebrows**: omit tracked ALL-CAPS monospace eyebrows above headers that are already self-explanatory.
+- **No decorative status pills**: do not add pulsing dots or `LIVE`/`ACTIVE`/`READY` pills to static or healthy states; reserve status badges for exceptions, warnings, and in-flight work.
+- **Restrained color and shadows**: avoid unprovoked indigo/purple gradients, aurora blobs, or colored glow shadows; ground the card in high-contrast neutrals with one deliberate accent (and semantic series colors).
+- **No card inception**: separate chart plots, summaries, and legends with whitespace, typography scale, and hairline dividers rather than nesting bordered cards inside cards.
+- **SF Symbols over emojis**: never place emojis in chart controls, legends, or headings; use SF Symbols (`Image(systemName:)`) consistently.
+- **Plain, literal copy**: write direct user-facing titles and metric labels; avoid marketing verbs (*Elevate*, *Unleash*, *Supercharge*) and internal architecture/context leakage.
