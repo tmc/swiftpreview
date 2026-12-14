@@ -8,6 +8,7 @@ import (
 	"image/color"
 	"image/gif"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -509,4 +510,47 @@ func inspectPNGChunks(t *testing.T, b []byte) []pngChunk {
 		}
 	}
 	return out
+}
+
+func TestDiffDimensions(t *testing.T) {
+	for _, tt := range []struct {
+		w, h int
+		rect [4]int
+		pct  float64
+	}{
+		{4, 2, [4]int{2, 0, 2, 2}, 50},
+		{2, 4, [4]int{0, 2, 2, 2}, 50},
+		{4, 4, [4]int{0, 0, 4, 4}, 75},
+		{1, 4, [4]int{0, 0, 2, 4}, 4.0 / 6 * 100},
+	} {
+		a, b := image.NewNRGBA(image.Rect(0, 0, 2, 2)), image.NewNRGBA(image.Rect(0, 0, tt.w, tt.h))
+		for range 2 {
+			d := CompareImages(a, b, nil, 1, 0, 0)
+			if d.ChangedRect != tt.rect || math.Abs(d.ChangedPct-tt.pct) > 1e-9 || len(d.Hotspots) != 1 || d.Hotspots[0].ChangedPct != d.ChangedPct {
+				t.Errorf("%v vs %v: %+v, want rect %v and %g%%", a.Bounds(), b.Bounds(), d, tt.rect, tt.pct)
+			}
+			a, b = b, a
+		}
+	}
+}
+
+func TestDiffTransparency(t *testing.T) {
+	a := image.NewNRGBA(image.Rect(0, 0, 1, 1))
+	b := makeSolidNRGBA(1, 1, color.NRGBA{A: 255})
+	if d := CompareImages(a, b, nil, 1, 0, 0); d.Passed || d.MeanDeltaE < 99 {
+		t.Errorf("opaque black vs transparent: %+v", d)
+	}
+	b.SetNRGBA(0, 0, color.NRGBA{R: 255})
+	if d := CompareImages(a, b, nil, 1, 0, 0); !d.Passed || d.MeanDeltaE != 0 {
+		t.Errorf("hidden color: %+v", d)
+	}
+}
+
+func TestSSIMIncludesPartialBlocks(t *testing.T) {
+	a := image.NewNRGBA(image.Rect(0, 0, 9, 9))
+	b := image.NewNRGBA(a.Bounds())
+	b.SetNRGBA(8, 8, color.NRGBA{A: 255})
+	if d := CompareImages(a, b, nil, 1, 0, 0); d.SSIM >= 1 || d.SSIM < 80.0/81 {
+		t.Errorf("last pixel change: SSIM = %g", d.SSIM)
+	}
 }

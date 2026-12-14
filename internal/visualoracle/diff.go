@@ -50,13 +50,14 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 	ovH := minInt(refH, candH)
 	maxW := maxInt(refW, candW)
 	maxH := maxInt(refH, candH)
-	totalPixels := maxW * maxH
-	if totalPixels == 0 {
-		return DiffReport{Passed: true, SSIM: 1.0}
+	// The union excludes corners outside both images.
+	totalPixels := refW*refH + candW*candH - ovW*ovH
+	var deltaGrid []float32
+	var changedGrid []uint8
+	if len(nodes) > 0 {
+		deltaGrid = make([]float32, ovW*ovH)
+		changedGrid = make([]uint8, ovW*ovH)
 	}
-
-	deltaGrid := make([]float32, ovW*ovH)
-	changedGrid := make([]uint8, ovW*ovH)
 
 	var (
 		changedCount int
@@ -76,7 +77,7 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 			off := x * 4
 			r1, g1, b1, a1 := rRow[off], rRow[off+1], rRow[off+2], rRow[off+3]
 			r2, g2, b2, a2 := cRow[off], cRow[off+1], cRow[off+2], cRow[off+3]
-			if r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2 {
+			if a1 == a2 && (a1 == 0 || r1 == r2 && g1 == g2 && b1 == b2) {
 				continue
 			}
 
@@ -85,7 +86,9 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 				absDiffU8(b1, b2) > pixelTol ||
 				absDiffU8(a1, a2) > pixelTol {
 				changedCount++
-				changedGrid[gridRow+x] = 1
+				if changedGrid != nil {
+					changedGrid[gridRow+x] = 1
+				}
 				if x < minX {
 					minX = x
 				}
@@ -100,8 +103,10 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 				}
 			}
 
-			de := deltaE2000RGB(r1, g1, b1, r2, g2, b2)
-			deltaGrid[gridRow+x] = float32(de)
+			de := pixelDelta(r1, g1, b1, a1, r2, g2, b2, a2)
+			if deltaGrid != nil {
+				deltaGrid[gridRow+x] = float32(de)
+			}
 			sumDeltaE += de
 		}
 	}
@@ -111,24 +116,15 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 	if extraPixels > 0 {
 		changedCount += extraPixels
 		sumDeltaE += float64(extraPixels) * 100.0
-		if minX > ovW {
-			minX = ovW
-		}
-		if minY > ovH {
-			minY = ovH
-		}
-		if maxW-1 > maxX {
-			maxX = maxW - 1
-		}
-		if maxH-1 > maxY {
-			maxY = maxH - 1
-		}
-		if minX == maxW {
-			minX = 0
-		}
-		if minY == maxH {
+		if maxW > ovW {
+			minX = min(minX, ovW)
 			minY = 0
 		}
+		if maxH > ovH {
+			minX = 0
+			minY = min(minY, ovH)
+		}
+		maxX, maxY = maxW-1, maxH-1
 	}
 
 	var changedRect [4]int
@@ -144,7 +140,7 @@ func CompareImages(refImg, candImg image.Image, nodes []Node, scale float64, pix
 		ssim *= float64(ovW*ovH) / float64(totalPixels)
 	}
 
-	hotspots := computeHotspots(nodes, scale, ovW, ovH, deltaGrid, changedGrid, changedRect, changedCount, meanDeltaE)
+	hotspots := computeHotspots(nodes, scale, ovW, ovH, deltaGrid, changedGrid, changedRect, changedPct, meanDeltaE)
 
 	return DiffReport{
 		Passed:      changedPct <= maxChangedPct,
@@ -186,6 +182,10 @@ func RenderDiffHeatmap(refImg, candImg image.Image) *image.NRGBA {
 		for x := 0; x < outW; x++ {
 			inRef := x < refW && y < refH
 			inCand := x < candW && y < candH
+			if !inRef && !inCand {
+				outOff += 4
+				continue
+			}
 			if !inRef || !inCand {
 				// Dimension mismatch region: highlight in vivid red-magenta.
 				out.Pix[outOff] = 235
@@ -201,21 +201,15 @@ func RenderDiffHeatmap(refImg, candImg image.Image) *image.NRGBA {
 			r1, g1, b1, a1 := ref.Pix[rOff], ref.Pix[rOff+1], ref.Pix[rOff+2], ref.Pix[rOff+3]
 			r2, g2, b2, a2 := cand.Pix[cOff], cand.Pix[cOff+1], cand.Pix[cOff+2], cand.Pix[cOff+3]
 
-			if r1 == r2 && g1 == g2 && b1 == b2 && a1 == a2 {
+			if a1 == a2 && (a1 == 0 || r1 == r2 && g1 == g2 && b1 == b2) {
 				// Dimmed grayscale backdrop (35% luma) for spatial context.
-				luma := uint8((0.299*float64(r2) + 0.587*float64(g2) + 0.114*float64(b2)) * 0.35)
-				out.Pix[outOff] = luma
-				out.Pix[outOff+1] = luma
-				out.Pix[outOff+2] = luma
+				gray := uint8(luma(cand.Pix[cOff:]) * 0.35)
+				out.Pix[outOff] = gray
+				out.Pix[outOff+1] = gray
+				out.Pix[outOff+2] = gray
 				out.Pix[outOff+3] = 255
 			} else {
-				de := deltaE2000RGB(r1, g1, b1, r2, g2, b2)
-				if a1 != a2 {
-					aDiff := float64(absDiffU8(a1, a2)) / 255.0 * 40.0
-					if aDiff > de {
-						de = aDiff
-					}
-				}
+				de := pixelDelta(r1, g1, b1, a1, r2, g2, b2, a2)
 				hr, hg, hb := heatmapColor(de)
 				out.Pix[outOff] = hr
 				out.Pix[outOff+1] = hg
@@ -226,6 +220,28 @@ func RenderDiffHeatmap(refImg, candImg image.Image) *image.NRGBA {
 		}
 	}
 	return out
+}
+
+// pixelDelta compares translucent pixels over both black and white so
+// changes in opacity remain visible even for black or white artwork.
+func pixelDelta(r1, g1, b1, a1, r2, g2, b2, a2 uint8) float64 {
+	if a1 == 255 && a2 == 255 {
+		return deltaE2000RGB(r1, g1, b1, r2, g2, b2)
+	}
+	premul := func(c, alpha uint8) uint8 { return uint8((int(c)*int(alpha) + 127) / 255) }
+	r1, g1, b1 = premul(r1, a1), premul(g1, a1), premul(b1, a1)
+	r2, g2, b2 = premul(r2, a2), premul(g2, a2), premul(b2, a2)
+	x, y := 255-a1, 255-a2
+	return max(deltaE2000RGB(r1, g1, b1, r2, g2, b2), deltaE2000RGB(r1+x, g1+x, b1+x, r2+y, g2+y, b2+y))
+}
+
+// luma composites a pixel over neutral gray for structural comparison.
+func luma(p []byte) float64 {
+	y := 0.299*float64(p[0]) + 0.587*float64(p[1]) + 0.114*float64(p[2])
+	if p[3] == 255 {
+		return y
+	}
+	return 127.5 + (y-127.5)*float64(p[3])/255
 }
 
 // heatmapColor maps perceptual ΔE to a yellow -> orange -> red gradient.
@@ -251,7 +267,7 @@ func heatmapColor(de float64) (uint8, uint8, uint8) {
 	return 255, g, b
 }
 
-func computeHotspots(nodes []Node, scale float64, w, h int, deltaGrid []float32, changedGrid []uint8, changedRect [4]int, changedCount int, overallDeltaE float64) []Hotspot {
+func computeHotspots(nodes []Node, scale float64, w, h int, deltaGrid []float32, changedGrid []uint8, changedRect [4]int, changedPct, overallDeltaE float64) []Hotspot {
 	if w <= 0 || h <= 0 {
 		return nil
 	}
@@ -293,13 +309,13 @@ func computeHotspots(nodes []Node, scale float64, w, h int, deltaGrid []float32,
 		})
 	}
 
-	if len(hotspots) == 0 && changedCount > 0 && changedRect[2] > 0 && changedRect[3] > 0 {
+	if len(hotspots) == 0 && changedPct > 0 && changedRect[2] > 0 && changedRect[3] > 0 {
 		hotspots = append(hotspots, Hotspot{
 			Role:       "region",
 			Label:      "changed_bounds",
 			Rect:       changedRect,
 			MeanDeltaE: overallDeltaE,
-			ChangedPct: float64(changedCount) / float64(w*h) * 100.0,
+			ChangedPct: changedPct,
 		})
 		return hotspots
 	}
@@ -329,28 +345,19 @@ func computeWindowedSSIM(ref, cand *image.NRGBA, w, h int) float64 {
 	refBase := ref.PixOffset(rb.Min.X, rb.Min.Y)
 	candBase := cand.PixOffset(cb.Min.X, cb.Min.Y)
 
-	blockW := 8
-	blockH := 8
-	if w < blockW {
-		blockW = w
-	}
-	if h < blockH {
-		blockH = h
-	}
-
 	var sumSSIM float64
-	var blocks int
-
-	for by := 0; by+blockH <= h; by += blockH {
-		for bx := 0; bx+blockW <= w; bx += blockW {
+	for by := 0; by < h; by += 8 {
+		blockH := min(8, h-by)
+		for bx := 0; bx < w; bx += 8 {
+			blockW := min(8, w-bx)
 			n := float64(blockW * blockH)
 			var sumX, sumY, sumXX, sumYY, sumXY float64
 			for dy := 0; dy < blockH; dy++ {
 				rOff := refBase + (by+dy)*ref.Stride + bx*4
 				cOff := candBase + (by+dy)*cand.Stride + bx*4
 				for dx := 0; dx < blockW; dx++ {
-					lx := 0.299*float64(ref.Pix[rOff]) + 0.587*float64(ref.Pix[rOff+1]) + 0.114*float64(ref.Pix[rOff+2])
-					ly := 0.299*float64(cand.Pix[cOff]) + 0.587*float64(cand.Pix[cOff+1]) + 0.114*float64(cand.Pix[cOff+2])
+					lx := luma(ref.Pix[rOff:])
+					ly := luma(cand.Pix[cOff:])
 					sumX += lx
 					sumY += ly
 					sumXX += lx * lx
@@ -374,17 +381,14 @@ func computeWindowedSSIM(ref, cand *image.NRGBA, w, h int) float64 {
 			num := (2*muX*muY + c1) * (2*covXY + c2)
 			den := (muX*muX + muY*muY + c1) * (varX + varY + c2)
 			if den > 0 {
-				sumSSIM += num / den
+				sumSSIM += n * (num / den)
 			} else {
-				sumSSIM += 1.0
+				sumSSIM += n
 			}
-			blocks++
+
 		}
 	}
-	if blocks == 0 {
-		return 1.0
-	}
-	return sumSSIM / float64(blocks)
+	return sumSSIM / float64(w*h)
 }
 
 // rgbToLab converts sRGB 8-bit channels to CIE L*a*b* (D65 illuminant).
