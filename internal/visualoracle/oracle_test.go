@@ -227,6 +227,7 @@ func TestEvaluateAssertions(t *testing.T) {
 		Blank:                   false,
 		PlaceholderYellowPixels: 0,
 		ColoredPixels:           5000,
+		contrasts:               []contrastSample{{2.10, [4]int{10, 20, 80, 18}}},
 		Issues: []AuditIssue{
 			{
 				Code:     "low_contrast",
@@ -552,5 +553,33 @@ func TestSSIMIncludesPartialBlocks(t *testing.T) {
 	b.SetNRGBA(8, 8, color.NRGBA{A: 255})
 	if d := CompareImages(a, b, nil, 1, 0, 0); d.SSIM >= 1 || d.SSIM < 80.0/81 {
 		t.Errorf("last pixel change: SSIM = %g", d.SSIM)
+	}
+}
+
+func TestAuditLevelsAndAssertions(t *testing.T) {
+	img := makeSolidNRGBA(40, 20, color.NRGBA{255, 255, 255, 255})
+	fillRect(img, image.Rect(0, 0, 10, 20), color.NRGBA{105, 105, 105, 255})
+	nodes := []Node{
+		{Role: "AXStaticText", Width: 40, Height: 20},
+		{Role: "AXImage", X: 5, Width: 40, Height: 20},
+	}
+	for _, level := range []string{"AA", "AAA"} {
+		rep := Audit(img, nil, nodes, 1, level)
+		// The text measures about 5.5:1. The stricter assertion must
+		// fail even when the selected audit level emits no issue.
+		iss := findIssue(rep.Issues, "low_contrast")
+		if (iss != nil) != (level == "AAA") || iss != nil && iss.Severity != "error" {
+			t.Errorf("%s: issues %+v", level, rep.Issues)
+		}
+		results := EvaluateAssertions([]string{"contrast >= 4.5", "contrast >= 7", "no_clipping", "no_overlaps"}, rep, nil, nodes, 1)
+		for i, r := range results {
+			if r.Passed != (i == 0) {
+				t.Errorf("%s: %+v", level, r)
+			}
+		}
+	}
+	rep := Audit(img, nil, nil, 1, "AA")
+	if r := EvaluateAssertions([]string{"contrast >= 4.5"}, rep, nil, nil, 1)[0]; r.Passed || !strings.Contains(r.Reason, "no contrast") {
+		t.Errorf("missing measurements: %+v", r)
 	}
 }

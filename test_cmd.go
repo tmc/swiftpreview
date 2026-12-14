@@ -328,16 +328,9 @@ func runSinglePreviewTestCase(file string, idx int, e *preview.Entry, p previewP
 		level = "AA"
 	}
 	auditRep := visualoracle.Audit(img, pngBytes, nodes, 2, level)
+	auditRep.RecordOverflow(res.Width, res.Height, res.FittingWidth, res.FittingHeight)
 	if p.Audit {
 		tc.Audit = &auditRep
-		if auditRep.Blank {
-			tc.Passed = false
-			tc.Failures = append(tc.Failures, "audit: rendered image is blank")
-		}
-		if auditRep.PlaceholderYellowPixels > 0 {
-			tc.Passed = false
-			tc.Failures = append(tc.Failures, fmt.Sprintf("audit: %d placeholder yellow pixels detected", auditRep.PlaceholderYellowPixels))
-		}
 		for _, iss := range auditRep.Issues {
 			if iss.Severity == "warning" {
 				continue

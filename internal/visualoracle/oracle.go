@@ -34,8 +34,14 @@ type AuditIssue struct {
 	Rect     [4]int `json:"rect,omitempty"` // x, y, w, h in image pixels
 }
 
+type contrastSample struct {
+	ratio float64
+	rect  [4]int
+}
+
 // AuditReport summarizes pixel-level and structural visual-audit checks.
 type AuditReport struct {
+	contrasts               []contrastSample
 	Blank                   bool         `json:"blank"`
 	PlaceholderYellowPixels int          `json:"placeholder_yellow_pixels"`
 	ColoredPixels           int          `json:"colored_pixels"`
@@ -87,7 +93,7 @@ func DetectColorSpace(pngBytes []byte) string {
 
 // Audit inspects img (and optional raw pngBytes) for blank frames,
 // placeholder-yellow pixels, content coverage, color space, and — when level
-// is "hig" or "full" — WCAG 2.1 contrast, macOS HIG hit targets, sibling
+// is "AA", "AAA", "hig", or "full" — WCAG 2.1 contrast, macOS HIG hit targets, sibling
 // overlaps, out-of-bounds clipping, and unlabeled interactive controls.
 func Audit(img image.Image, pngBytes []byte, nodes []Node, scale float64, level string) AuditReport {
 	if scale <= 0 {
@@ -145,11 +151,12 @@ func Audit(img image.Image, pngBytes []byte, nodes []Node, scale float64, level 
 	}
 
 	lvl := strings.ToLower(strings.TrimSpace(level))
-	if lvl == "hig" || lvl == "full" {
+	switch lvl {
+	case "aa", "aaa", "hig", "full":
 		rootW := float64(w) / scale
 		rootH := float64(h) / scale
 		displayP3 := report.ColorSpace == "display-p3"
-		auditHIG(img, nodes, scale, rootW, rootH, displayP3, &report)
+		auditHIG(img, nodes, scale, rootW, rootH, displayP3, lvl, &report)
 	}
 
 	return report
@@ -395,7 +402,7 @@ func scanPixelsFast(img image.Image) (placeholderYellow, colored int) {
 	}
 }
 
-func auditHIG(img image.Image, nodes []Node, scale, rootW, rootH float64, displayP3 bool, report *AuditReport) {
+func auditHIG(img image.Image, nodes []Node, scale, rootW, rootH float64, displayP3 bool, level string, report *AuditReport) {
 	// 1. Per-node checks: WCAG contrast, hit-target size, clipping, unlabeled controls.
 	for i := range nodes {
 		n := nodes[i]
@@ -407,13 +414,18 @@ func auditHIG(img image.Image, nodes []Node, scale, rootW, rootH float64, displa
 		// WCAG 2.1 contrast on text and buttons.
 		if n.Role == "AXStaticText" || n.Role == "AXButton" {
 			if ratio, ok := BoxContrast(img, rect, displayP3); ok {
-				minRatio := 4.5
+				report.contrasts = append(report.contrasts, contrastSample{ratio, rect})
+				minRatio, largeRatio := 4.5, 3.0
+				if level == "aaa" {
+					minRatio, largeRatio = 7, 4.5
+				}
+				// AX frames give a height estimate, not the font size.
 				if n.Height >= 24 {
-					minRatio = 3.0
+					minRatio = largeRatio
 				}
 				if ratio < minRatio {
 					sev := "warning"
-					if ratio < 3.0 {
+					if ratio < 3.0 || level == "aa" || level == "aaa" {
 						sev = "error"
 					}
 					nodeCopy := n

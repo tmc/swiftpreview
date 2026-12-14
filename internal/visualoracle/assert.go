@@ -210,28 +210,15 @@ func evalOne(raw string, audit AuditReport, diff *DiffReport, nodes []Node, scal
 				Reason:     fmt.Sprintf("content_coverage %.2f%% fails %s %.2f%%", audit.ContentCoveragePct, op, val),
 			}
 		case "contrast":
-			for _, iss := range audit.Issues {
-				if iss.Code != "low_contrast" {
-					continue
-				}
-				// Parse measured ratio from message if present, else treat as failing.
-				if ratio, parsed := parseContrastFromMessage(iss.Message); parsed {
-					if !compareFloat(ratio, op, val) {
-						r := iss.Rect
-						return AssertionResult{
-							Expression: expr,
-							Passed:     false,
-							Reason:     fmt.Sprintf("measured contrast %.2f fails %s %.2f (%s)", ratio, op, val, iss.Message),
-							FailRect:   rectPtrIfNonZero(r),
-						}
-					}
-				} else {
-					r := iss.Rect
+			if len(audit.contrasts) == 0 {
+				return AssertionResult{Expression: expr, Reason: "no contrast measurements available"}
+			}
+			for _, sample := range audit.contrasts {
+				if !compareFloat(sample.ratio, op, val) {
 					return AssertionResult{
 						Expression: expr,
-						Passed:     false,
-						Reason:     iss.Message,
-						FailRect:   rectPtrIfNonZero(r),
+						Reason:     fmt.Sprintf("measured contrast %.4g fails %s %g", sample.ratio, op, val),
+						FailRect:   rectPtrIfNonZero(sample.rect),
 					}
 				}
 			}
@@ -347,22 +334,4 @@ func compareFloat(lhs float64, op string, rhs float64) bool {
 		return lhs == rhs
 	}
 	return false
-}
-
-func parseContrastFromMessage(msg string) (float64, bool) {
-	// Matches "low contrast 2.15:1 ..."
-	idx := strings.Index(msg, ":1")
-	if idx <= 0 {
-		return 0, false
-	}
-	start := idx - 1
-	for start >= 0 && ((msg[start] >= '0' && msg[start] <= '9') || msg[start] == '.') {
-		start--
-	}
-	numStr := msg[start+1 : idx]
-	v, err := strconv.ParseFloat(numStr, 64)
-	if err != nil {
-		return 0, false
-	}
-	return v, true
 }
