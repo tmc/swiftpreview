@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"encoding/xml"
@@ -123,13 +122,27 @@ func runTest(args []string) error {
 		return fmt.Errorf("test: create temp dir: %w", err)
 	}
 
+	if !*asJSON {
+		defer os.RemoveAll(outDir)
+	}
 	suiteStart := time.Now()
 	var cases []testCaseResult
 
 	ui.Main(func() {
 		for _, file := range files {
-			filePragmas, linePragmas, _ := parsePreviewPragmasFile(file)
-			directiveDeps, _ := parseDepDirectives([]string{file})
+			fail := func(err error) {
+				cases = append(cases, testCaseResult{File: file, Preview: filepath.Base(file), Failures: []string{err.Error()}})
+			}
+			filePragmas, linePragmas, err := parsePreviewPragmasFile(file)
+			if err != nil {
+				fail(err)
+				continue
+			}
+			directiveDeps, err := parseDepDirectives([]string{file})
+			if err != nil {
+				fail(err)
+				continue
+			}
 			allDeps := mergeDepFiles(depFiles, directiveDeps, nil)
 
 			b, cErr := preview.CompileAndLoadWithOptions(preview.CompileOptions{
@@ -140,16 +153,16 @@ func runTest(args []string) error {
 				DisableHotPatch: true,
 			}, file)
 			if cErr != nil {
-				cases = append(cases, testCaseResult{
-					File:     file,
-					Preview:  filepath.Base(file),
-					Passed:   false,
-					Failures: []string{enrichCompileError(cErr, []string{file}, allDeps).Error()},
-				})
+				fail(enrichCompileError(cErr, []string{file}, allDeps))
 				continue
 			}
 
-			for _, item := range filterEntriesForFiles(b.Entries(), []string{file}, false) {
+			entries := filterEntriesForFiles(b.Entries(), []string{file}, false)
+			if len(entries) == 0 {
+				fail(fmt.Errorf("no previews found in %s", file))
+				continue
+			}
+			for _, item := range entries {
 				e := item.Entry
 				p := mergePragmas(filePragmas, linePragmas[e.Line])
 				variants := p.Variants
@@ -421,7 +434,7 @@ func discoverPreviewFiles(roots []string) ([]string, error) {
 			}
 			data, rErr := os.ReadFile(p)
 			if rErr != nil {
-				return nil
+				return rErr
 			}
 			if !bytes.Contains(data, []byte("#Preview")) {
 				return nil
@@ -459,15 +472,15 @@ func parsePreviewPragmasFile(path string) (fileLevel previewPragmas, perLine map
 
 func parsePreviewPragmas(src string) (fileLevel previewPragmas, perLine map[int]previewPragmas) {
 	perLine = make(map[int]previewPragmas)
-	scanner := bufio.NewScanner(strings.NewReader(src))
+
 	var pending previewPragmas
 	hasPending := false
 	inHeader := true
 	lineNum := 0
 
-	for scanner.Scan() {
+	for line := range strings.Lines(src) {
 		lineNum++
-		trimmed := strings.TrimSpace(scanner.Text())
+		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			if inHeader && hasPending {
 				fileLevel = mergePragmas(fileLevel, pending)

@@ -121,3 +121,23 @@ func TestFormatJUnitXML(t *testing.T) {
 		t.Error("expected failure element on second test case")
 	}
 }
+
+func TestLongSwiftLine(t *testing.T) {
+	src := "//" + strings.Repeat("a", 100000) + "\nimport SwiftUI\n// swiftpreview:dep Helpers.swift\n// swiftpreview:assert not_blank\n#Preview { Text(\"Hello\") }\n"
+	_, lines := parsePreviewPragmas(src)
+	if !reflect.DeepEqual(lines[5].Assertions, []string{"not_blank"}) {
+		t.Fatalf("line 5: %+v", lines[5])
+	}
+	if !hasAtMainDirective(src + "@main struct App {}") {
+		t.Error("missed @main")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Card.swift")
+	if err := os.WriteFile(path, []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+	deps, err := parseDepDirectives([]string{path})
+	if err != nil || !reflect.DeepEqual(deps, []string{filepath.Join(dir, "Helpers.swift")}) {
+		t.Fatalf("deps=%v, err=%v", deps, err)
+	}
+}

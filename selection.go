@@ -3,7 +3,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -229,16 +229,17 @@ func parseDepDirectives(files []string) ([]string, error) {
 		}
 		visited[abs] = true
 
-		f, err := os.Open(abs)
-		if err != nil {
+		data, err := os.ReadFile(abs)
+		if os.IsNotExist(err) {
 			return nil // let the compiler report missing files
 		}
-		defer f.Close()
+		if err != nil {
+			return err
+		}
 
 		dir := filepath.Dir(abs)
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
+		for raw := range bytes.Lines(data) {
+			line := strings.TrimSpace(string(raw))
 			if !strings.HasPrefix(line, "//") {
 				continue
 			}
@@ -270,7 +271,7 @@ func parseDepDirectives(files []string) ([]string, error) {
 				}
 			}
 		}
-		return sc.Err()
+		return nil
 	}
 
 	for _, f := range files {
@@ -347,9 +348,8 @@ func expandModuleDir(moduleDir string, targetFiles []string) ([]string, error) {
 }
 
 func hasAtMainDirective(src string) bool {
-	sc := bufio.NewScanner(strings.NewReader(src))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	for raw := range strings.Lines(src) {
+		line := strings.TrimSpace(raw)
 		if strings.HasPrefix(line, "//") {
 			continue
 		}
