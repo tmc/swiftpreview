@@ -1044,6 +1044,8 @@ func (st *state) renderVariantsMatrix(
 	var firstNodes []ui.AccessibilityNode
 	var firstOutcome renderOutcome
 	failedAny := false
+	var assertions []visualoracle.AssertionResult
+	assertionsPassed := true
 
 	for vi, spec := range args.Variants {
 		vp, label, err := applyVariantSpec(baseParams, spec)
@@ -1071,10 +1073,14 @@ func (st *state) renderVariantsMatrix(
 		if args.Audit || len(args.Assert) > 0 {
 			vNodes := convertAccessibilityNodes(outcome.accessibilityNodes)
 			rep := visualoracle.Audit(img, pngBytes, vNodes, vp.scale, "AA")
-			ok := !rep.Blank && rep.PlaceholderYellowPixels == 0 && len(rep.Issues) == 0
+			rep.RecordOverflow(outcome.width, outcome.height, outcome.fittingWidth, outcome.fittingHeight)
+			ok := !args.Audit || len(rep.Issues) == 0
 			if len(args.Assert) > 0 {
 				for _, a := range visualoracle.EvaluateAssertions(args.Assert, rep, nil, vNodes, vp.scale) {
+					a.Variant = label
+					assertions = append(assertions, a)
 					if !a.Passed {
+						assertionsPassed = false
 						ok = false
 					}
 				}
@@ -1121,6 +1127,10 @@ func (st *state) renderVariantsMatrix(
 		RenderMS:         totalRenderMS,
 		Cached:           cached,
 		Backend:          "direct",
+	}
+	if len(assertions) > 0 {
+		out.Assertions = assertions
+		out.AssertionsPassed = &assertionsPassed
 	}
 	if args.SpatialGraph {
 		out.SpatialGraph = visualoracle.SpatialSummary(convertAccessibilityNodes(firstNodes), firstOutcome.width, firstOutcome.height)

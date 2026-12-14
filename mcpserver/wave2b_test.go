@@ -369,10 +369,12 @@ func TestRenderPreviewWave2bFeatures(t *testing.T) {
 	vRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
 		Name: "render_preview",
 		Arguments: map[string]any{
-			"files":    []string{swiftFile},
-			"width":    240,
-			"height":   140,
-			"variants": []string{"light", "dark"},
+			"files":        []string{swiftFile},
+			"width":        240,
+			"height":       140,
+			"variants":     []string{"light", "dark"},
+			"assert":       []string{"colored_pixels > 9999999"},
+			"image_policy": "never",
 		},
 	})
 	if err != nil {
@@ -384,6 +386,9 @@ func TestRenderPreviewWave2bFeatures(t *testing.T) {
 	var vOut RenderPreviewOutput
 	if err := json.Unmarshal([]byte(vRes.Content[0].(*mcp.TextContent).Text), &vOut); err != nil {
 		t.Fatalf("unmarshal variants: %v", err)
+	}
+	if vOut.AssertionsPassed == nil || *vOut.AssertionsPassed || len(vOut.Assertions) != 2 || vOut.Assertions[0].Variant != "light" || vOut.Assertions[1].Variant != "dark" {
+		t.Errorf("missing per-variant failures: %+v", vOut.Assertions)
 	}
 	if vOut.ContactSheetPath == "" {
 		t.Error("expected ContactSheetPath")

@@ -9,6 +9,7 @@ import (
 // AssertionResult reports the outcome of a single declarative visual assertion.
 type AssertionResult struct {
 	Expression string  `json:"expression"`
+	Variant    string  `json:"variant,omitempty"`
 	Passed     bool    `json:"passed"`
 	Reason     string  `json:"reason,omitempty"`
 	FailRect   *[4]int `json:"fail_rect,omitempty"`
