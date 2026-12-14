@@ -96,6 +96,9 @@ func runTest(args []string) error {
 		return err
 	}
 
+	if *asJSON && *junitPath == "-" {
+		return fmt.Errorf("test: -json and -junit - both write to stdout")
+	}
 	roots := fs.Args()
 	if len(roots) == 0 {
 		roots = []string{"."}
@@ -196,7 +199,9 @@ func runTest(args []string) error {
 			return fmt.Errorf("test: marshal junit xml: %w", err)
 		}
 		if *junitPath == "-" {
-			_, _ = stdout.Write(xmlBytes)
+			if _, err := stdout.Write(xmlBytes); err != nil {
+				return fmt.Errorf("test: write junit xml: %w", err)
+			}
 		} else {
 			if err := os.MkdirAll(filepath.Dir(*junitPath), 0o755); err != nil {
 				return fmt.Errorf("test: mkdir junit dir: %w", err)
@@ -210,7 +215,9 @@ func runTest(args []string) error {
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(rep)
+		if err := enc.Encode(rep); err != nil {
+			return fmt.Errorf("test: write json: %w", err)
+		}
 	} else if *junitPath != "-" {
 		for _, tc := range rep.Cases {
 			status := "PASS"

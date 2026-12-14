@@ -141,3 +141,9 @@ func TestLongSwiftLine(t *testing.T) {
 		t.Fatalf("deps=%v, err=%v", deps, err)
 	}
 }
+
+func TestConflictingTestReports(t *testing.T) {
+	if err := runTest([]string{"-json", "-junit", "-"}); err == nil || !strings.Contains(err.Error(), "stdout") {
+		t.Fatalf("got %v, want stdout conflict", err)
+	}
+}
