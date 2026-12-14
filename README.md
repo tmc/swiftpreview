@@ -103,6 +103,37 @@ Offscreen `NSHostingView` captures (`swiftpreview render`, headless MCP) are fas
 | Perceptual golden diff (`ssim`, `delta_e`, `changed_pct`, hotspots) | No | Yes (`-golden-dir`) | Yes (`compare_preview` / `reference_png`) |
 | Go test integration (`package previewtest`) | — | Wraps `render -json` + PNG assertions | — |
 
+### Running visual checks
+
+Place assertions immediately above a preview to check each variant.
+
+```swift
+import SwiftUI
+
+// swiftpreview:variants light,dark
+// swiftpreview:assert not_blank
+// swiftpreview:assert no_clipping
+#Preview("Card") {
+    Text("Hello").padding()
+}
+```
+
+```sh
+swiftpreview test -golden-dir goldens -update Card.swift
+swiftpreview test -golden-dir goldens -json -junit results.xml Card.swift
+```
+
+Each passing case replaces its golden PNG atomically. A failed assertion leaves
+that case's baseline intact. Use a file for JUnit when JSON owns stdout.
+The JSON report includes paths to temporary PNGs for inspection.
+
+`// swiftpreview:audit AA` and `AAA` check accessibility frames and estimate
+contrast from rendered pixels. SwiftPreview uses frame height as a proxy for
+text size, so review flagged controls visually. An explicit assertion such as
+`// swiftpreview:assert contrast >= 4.5` checks every measured text or button
+region and fails when there are no measurements. Comparing two PNG files
+alone supplies no accessibility frames.
+
 ## MCP Server Configuration
 
 Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `swiftpreview mcp` over stdio:
