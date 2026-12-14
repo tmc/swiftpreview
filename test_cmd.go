@@ -180,6 +180,7 @@ func runTest(args []string) error {
 		}
 	})
 
+	finishTestCases(cases, *updateGolden)
 	rep := testSuiteReport{
 		Total:      len(cases),
 		DurationMS: time.Since(suiteStart).Milliseconds(),
@@ -362,17 +363,14 @@ func runSinglePreviewTestCase(file string, idx int, e *preview.Entry, p previewP
 
 	var diffPtr *visualoracle.DiffReport
 	if goldenDir != "" {
-		goldenName := sanitizeName(strings.TrimSuffix(filepath.Base(file), filepath.Ext(file))) + "-" + pngName
-		goldenPath := filepath.Join(goldenDir, goldenName)
+		goldenPath := filepath.Join(goldenDir, filepath.Base(pngPath))
 		tc.GoldenPath = goldenPath
-		if updateGolden {
-			if err := os.WriteFile(goldenPath, pngBytes, 0o644); err != nil {
-				tc.Passed = false
-				tc.Failures = append(tc.Failures, fmt.Sprintf("update golden: %v", err))
-			}
-		} else {
+		if !updateGolden {
 			gBytes, gErr := os.ReadFile(goldenPath)
-			if gErr != nil {
+			if gErr != nil && !os.IsNotExist(gErr) {
+				tc.Passed = false
+				tc.Failures = append(tc.Failures, fmt.Sprintf("read golden: %v", gErr))
+			} else if gErr != nil {
 				tc.Passed = false
 				tc.Failures = append(tc.Failures, fmt.Sprintf("missing golden %s (run with -update to create)", goldenPath))
 			} else if gImg, dErr := png.Decode(bytes.NewReader(gBytes)); dErr != nil {
@@ -402,6 +400,56 @@ func runSinglePreviewTestCase(file string, idx int, e *preview.Entry, p previewP
 	}
 
 	return tc
+}
+
+// Different source directories and variant labels can produce the same
+// sanitized name. Check the entire suite before publishing any baselines.
+func finishTestCases(cases []testCaseResult, update bool) {
+	count := make(map[string]int)
+	for _, tc := range cases {
+		count[tc.PNGPath]++
+	}
+	for i := range cases {
+		tc := &cases[i]
+		if tc.PNGPath == "" {
+			continue
+		}
+		if count[tc.PNGPath] > 1 {
+			tc.Passed = false
+			tc.Failures = append(tc.Failures, fmt.Sprintf("multiple test cases write %s", filepath.Base(tc.PNGPath)))
+			tc.PNGPath = ""
+			continue
+		}
+		if !update || !tc.Passed {
+			continue
+		}
+		data, err := os.ReadFile(tc.PNGPath)
+		if err == nil {
+			err = writeGolden(tc.GoldenPath, data)
+		}
+		if err != nil {
+			tc.Passed = false
+			tc.Failures = append(tc.Failures, fmt.Sprintf("update golden: %v", err))
+		}
+	}
+}
+
+func writeGolden(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".golden-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Chmod(0644)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func discoverPreviewFiles(roots []string) ([]string, error) {

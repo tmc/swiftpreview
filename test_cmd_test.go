@@ -147,3 +147,65 @@ func TestConflictingTestReports(t *testing.T) {
 		t.Fatalf("got %v, want stdout conflict", err)
 	}
 }
+
+func TestWriteGolden(t *testing.T) {
+	dir := t.TempDir()
+	dst := filepath.Join(dir, "golden.png")
+	for _, data := range []string{"old golden", "new"} {
+		if err := writeGolden(dst, []byte(data)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || string(got) != data {
+			t.Fatalf("read %q: %v", got, err)
+		}
+	}
+	if err := writeGolden(dst+"/bad", nil); err == nil {
+		t.Error("write to invalid directory succeeded")
+	}
+	blocked := filepath.Join(dir, "blocked")
+	if err := os.Mkdir(blocked, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeGolden(blocked, nil); err == nil {
+		t.Error("replaced directory")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 2 {
+		t.Fatalf("leftover files: %v, %v", entries, err)
+	}
+}
+
+func TestGoldenUpdateSkipsFailedAndAmbiguousCases(t *testing.T) {
+	dir := t.TempDir()
+	for _, tt := range []struct {
+		name              string
+		passed, duplicate bool
+		want              string
+	}{
+		{"passing", true, false, "candidate"},
+		{"failed", false, false, "baseline"},
+		{"duplicate", true, true, "baseline"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tc := testCaseResult{Passed: tt.passed, PNGPath: filepath.Join(dir, "candidate.png"), GoldenPath: filepath.Join(dir, "golden.png")}
+			if err := os.WriteFile(tc.PNGPath, []byte("candidate"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(tc.GoldenPath, []byte("baseline"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			cases := []testCaseResult{tc}
+			if tt.duplicate {
+				cases = append(cases, tc)
+			}
+			finishTestCases(cases, true)
+			for _, c := range cases {
+				if c.Passed != (tt.passed && !tt.duplicate) {
+					t.Errorf("unexpected result: %+v", c)
+				}
+			}
+			if got, err := os.ReadFile(tc.GoldenPath); err != nil || string(got) != tt.want {
+				t.Fatalf("read %q, %v; want %q", got, err, tt.want)
+			}
+		})
+	}
+}
