@@ -5,8 +5,11 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/tmc/swiftui/preview"
 )
@@ -60,5 +63,32 @@ func TestRunWorkerLoopRecycleSignal(t *testing.T) {
 	}
 	if resps[3].LoadedDylibs != 2 {
 		t.Errorf("resp[3] (quit) = {loaded=%d}, want 2", resps[3].LoadedDylibs)
+	}
+}
+
+func TestWorkerRecovery(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "worker")
+	w := newCLIRenderWorker(script)
+	defer w.Close()
+	for _, tt := range []struct{ body, want string }{
+		{"exec sleep 5", "timed out"},
+		{"read line; echo invalid; exec sleep 5", "decode worker response"},
+		{"read line; echo '{\"ok\":true}'", ""},
+	} {
+		if err := os.WriteFile(script, []byte("#!/bin/sh\n"+tt.body+"\n"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		req := workerRequest{Op: "ping"}
+		if tt.want == "timed out" {
+			req.OutPath = strings.Repeat("x", 1<<20)
+		}
+		resp, err := w.do(req, time.Second)
+		if tt.want == "" {
+			if err != nil || !resp.OK {
+				t.Fatalf("restart: %+v, %v", resp, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), tt.want) || w.cmd != nil {
+			t.Fatalf("want %q and reset, got %v, cmd=%v", tt.want, err, w.cmd)
+		}
 	}
 }

@@ -4,9 +4,11 @@ package mcpserver
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -297,5 +299,32 @@ func TestAnnotationWatcherStopsOnServerClose(t *testing.T) {
 	case <-watchDone:
 	default:
 		t.Fatal("expected watchAnnotationsFile goroutine to have exited before srv.Close() returned")
+	}
+}
+
+func TestPersistentWorkerCancellation(t *testing.T) {
+	w := newFakePersistentWorker(t, 2)
+	// Another render owns the worker. Cancellation must not wait for it.
+	w.busy <- struct{}{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := w.Call(ctx, workerReq{Op: "ping"})
+	<-w.busy
+	if !errors.Is(err, context.Canceled) || w.cmd != nil {
+		t.Fatalf("canceled request: %v, cmd=%v", err, w.cmd)
+	}
+	if err := os.WriteFile(w.exe, []byte("#!/bin/sh\necho stalled >&2\nexec sleep 5\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithTimeout(t.Context(), time.Second)
+	defer stop()
+	_, err = w.Call(ctx, workerReq{Op: "ping", OutPath: strings.Repeat("x", 1<<20)})
+	if !errors.Is(err, context.DeadlineExceeded) || w.cmd != nil {
+		t.Fatalf("blocked write: %v, cmd=%v", err, w.cmd)
+	}
+	w.exe = writeFakeWorkerScript(t)
+	if _, err := w.Call(t.Context(), workerReq{Op: "ping"}); err != nil {
+		t.Fatal(err)
 	}
 }

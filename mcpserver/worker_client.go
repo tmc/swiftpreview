@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/tmc/swiftpreview/internal/workerio"
 	ui "github.com/tmc/swiftui"
 )
 
@@ -111,7 +112,7 @@ type persistentWorker struct {
 	exe       string
 	maxDylibs int
 
-	mu           sync.Mutex
+	busy         chan struct{} // held while using or closing the child
 	cmd          *exec.Cmd
 	stdin        io.WriteCloser
 	stdout       *bufio.Reader
@@ -151,6 +152,7 @@ func (b *lockedBuffer) Reset() {
 func newPersistentWorker(exe string) *persistentWorker {
 	return &persistentWorker{
 		exe:          exe,
+		busy:         make(chan struct{}, 1),
 		maxDylibs:    defaultWorkerMaxDylibs,
 		loadedDylibs: make(map[string]struct{}),
 	}
@@ -164,6 +166,7 @@ func (w *persistentWorker) ensureStartedLocked() error {
 		return nil
 	}
 	cmd := exec.Command(w.exe, "_worker")
+	cmd.WaitDelay = 500 * time.Millisecond
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("worker stdin pipe: %w", err)
@@ -223,9 +226,16 @@ func isWorkerUnsupportedStderr(stderrTail string) bool {
 // response. On crash or timeout, the worker is terminated and reset so the
 // next Call starts a fresh worker cleanly.
 func (w *persistentWorker) Call(ctx context.Context, req workerReq) (workerResp, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	select {
+	case w.busy <- struct{}{}:
+		defer func() { <-w.busy }()
+	case <-ctx.Done():
+		return workerResp{}, ctx.Err()
+	}
 
+	if err := ctx.Err(); err != nil {
+		return workerResp{}, err
+	}
 	if w.cmd != nil && req.DylibPath != "" && w.maxDylibs > 0 {
 		if _, loaded := w.loadedDylibs[req.DylibPath]; !loaded && len(w.loadedDylibs) >= w.maxDylibs {
 			w.closeLocked()
@@ -244,73 +254,53 @@ func (w *persistentWorker) Call(ctx context.Context, req workerReq) (workerResp,
 	}
 	payload = append(payload, '\n')
 
-	if _, err := w.stdin.Write(payload); err != nil {
+	line, err := workerio.Exchange(ctx, w.stdin, w.stdout, payload)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			// Allow the process to finish exiting so Wait captures its signal.
+			time.Sleep(15 * time.Millisecond)
+		}
 		waitErr, stderrTail := w.resetLocked()
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if stderrTail != "" {
+				return workerResp{}, fmt.Errorf("worker: %w: %s", err, stderrTail)
+			}
+			return workerResp{}, fmt.Errorf("worker: %w", err)
+		}
 		if isWorkerUnsupportedStderr(stderrTail) {
 			w.unsupported = true
 			return workerResp{}, errWorkerUnsupported
 		}
 		return workerResp{}, formatPersistentWorkerCrash(err, waitErr, stderrTail)
 	}
-
-	type readResult struct {
-		line []byte
-		err  error
-	}
-	ch := make(chan readResult, 1)
-	reader := w.stdout
-	go func() {
-		line, rErr := reader.ReadBytes('\n')
-		ch <- readResult{line: line, err: rErr}
-	}()
-
-	select {
-	case <-ctx.Done():
+	var resp workerResp
+	if err := json.Unmarshal(line, &resp); err != nil {
 		_, stderrTail := w.resetLocked()
-		if stderrTail != "" {
-			return workerResp{}, fmt.Errorf("worker timed out (%v): %s", ctx.Err(), stderrTail)
-		}
-		return workerResp{}, fmt.Errorf("worker timed out: %w", ctx.Err())
-	case res := <-ch:
-		if res.err != nil {
-			// Give a brief moment for the process to finish exiting so Wait captures the signal.
-			time.Sleep(15 * time.Millisecond)
-			waitErr, stderrTail := w.resetLocked()
-			if isWorkerUnsupportedStderr(stderrTail) {
-				w.unsupported = true
-				return workerResp{}, errWorkerUnsupported
-			}
-			return workerResp{}, formatPersistentWorkerCrash(res.err, waitErr, stderrTail)
-		}
-		var resp workerResp
-		if err := json.Unmarshal(bytes.TrimSpace(res.line), &resp); err != nil {
-			_, stderrTail := w.resetLocked()
-			return workerResp{}, fmt.Errorf("decode worker response: %w (stderr: %s)", err, stderrTail)
-		}
-		if !resp.OK {
-			if resp.Error != "" {
-				return resp, errors.New(resp.Error)
-			}
-			return resp, errors.New("worker returned failure without message")
-		}
-		if req.DylibPath != "" {
-			if w.loadedDylibs == nil {
-				w.loadedDylibs = make(map[string]struct{})
-			}
-			w.loadedDylibs[req.DylibPath] = struct{}{}
-		}
-		if resp.Recycle && (w.maxDylibs <= 0 || resp.LoadedDylibs > w.maxDylibs) {
-			w.closeLocked()
-			w.recycles++
-		}
-		return resp, nil
+		return workerResp{}, fmt.Errorf("decode worker response: %w (stderr: %s)", err, stderrTail)
 	}
+	if !resp.OK {
+		if resp.Error != "" {
+			return resp, errors.New(resp.Error)
+		}
+		return resp, errors.New("worker returned failure without message")
+	}
+	if req.DylibPath != "" {
+		if w.loadedDylibs == nil {
+			w.loadedDylibs = make(map[string]struct{})
+		}
+		w.loadedDylibs[req.DylibPath] = struct{}{}
+	}
+	if resp.Recycle && (w.maxDylibs <= 0 || resp.LoadedDylibs > w.maxDylibs) {
+		w.closeLocked()
+		w.recycles++
+	}
+	return resp, nil
 }
 
 // Close shuts down the persistent worker process if running.
 func (w *persistentWorker) Close() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.busy <- struct{}{}
+	defer func() { <-w.busy }()
 	w.closeLocked()
 }
 

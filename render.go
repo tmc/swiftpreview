@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tmc/swiftpreview/internal/workerio"
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
@@ -242,6 +244,7 @@ func (w *cliRenderWorker) ensureStarted() error {
 		return nil
 	}
 	cmd := exec.Command(w.exe, "_worker")
+	cmd.WaitDelay = 500 * time.Millisecond
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("worker stdin pipe: %w", err)
@@ -264,21 +267,19 @@ func (w *cliRenderWorker) ensureStarted() error {
 	return nil
 }
 
-func (w *cliRenderWorker) killAndReset() {
-	if w.cmd == nil {
-		return
-	}
+func (w *cliRenderWorker) killAndReset() error {
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 	}
 	if w.cmd.Process != nil {
 		_ = w.cmd.Process.Kill()
 	}
-	_ = w.cmd.Wait()
+	err := w.cmd.Wait()
 	w.cmd = nil
 	w.stdin = nil
 	w.stdout = nil
 	w.stderr = nil
+	return err
 }
 
 func (w *cliRenderWorker) Close() {
@@ -319,51 +320,28 @@ func (w *cliRenderWorker) do(req workerRequest, timeout time.Duration) (workerRe
 		return workerResponse{}, fmt.Errorf("encode worker request: %w", err)
 	}
 	payload = append(payload, '\n')
-	if _, err := w.stdin.Write(payload); err != nil {
-		stderrText := w.stderr.String()
-		w.killAndReset()
-		return workerResponse{}, fmt.Errorf("crashed: %s", formatWorkerCrash(err, stderrText))
-	}
-
-	type readResult struct {
-		line []byte
-		err  error
-	}
-	ch := make(chan readResult, 1)
-	go func() {
-		line, rErr := w.stdout.ReadBytes('\n')
-		ch <- readResult{line: line, err: rErr}
-	}()
-
-	var rr readResult
+	ctx := context.Background()
 	if timeout > 0 {
-		timer := time.NewTimer(timeout)
-		select {
-		case rr = <-ch:
-			timer.Stop()
-		case <-timer.C:
-			w.killAndReset()
-			return workerResponse{}, fmt.Errorf("timed out after %s", timeout)
-		}
-	} else {
-		rr = <-ch
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
 	}
-
-	if rr.err != nil {
-		stderrText := w.stderr.String()
-		waitErr := w.cmd.Wait()
-		w.cmd = nil
-		w.stdin = nil
-		w.stdout = nil
-		w.stderr = nil
-		if waitErr == nil {
-			waitErr = rr.err
+	line, err := workerio.Exchange(ctx, w.stdin, w.stdout, payload)
+	if err != nil {
+		stderr := w.stderr
+		waitErr := w.killAndReset()
+		if errors.Is(err, context.DeadlineExceeded) {
+			return workerResponse{}, fmt.Errorf("timed out after %s: %w", timeout, err)
 		}
-		return workerResponse{}, fmt.Errorf("crashed: %s", formatWorkerCrash(waitErr, stderrText))
+		if waitErr == nil {
+			waitErr = err
+		}
+		return workerResponse{}, fmt.Errorf("crashed: %s", formatWorkerCrash(waitErr, stderr.String()))
 	}
 
 	var resp workerResponse
-	if err := json.Unmarshal(bytes.TrimSpace(rr.line), &resp); err != nil {
+	if err := json.Unmarshal(line, &resp); err != nil {
+		w.killAndReset()
 		return workerResponse{}, fmt.Errorf("decode worker response: %w", err)
 	}
 	return resp, nil
