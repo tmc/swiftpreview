@@ -2139,14 +2139,18 @@ func (g *galleryWindow) gridView(tiles []GalleryTile, dark, liveOn bool, cardBg,
 			cards = append(cards, g.tileCardView(t, dark, liveOn, cardBg, cardBorder, cursorsByTile[t.TileID], thumbW, thumbH))
 		}
 
-		columns := make([]ui.GridItem, cols)
-		for i := range columns {
-			columns[i] = ui.FlexibleGridItem(280, 640)
+		rows := make([]ui.Viewable, 0, (len(cards)+cols-1)/cols)
+		for start := 0; start < len(cards); start += cols {
+			end := min(start+cols, len(cards))
+			rows = append(rows, ui.HStack(cards[start:end]...).Spacing(spacing))
 		}
-		// Erase the grid so the ScrollView's type, and with it the user's
-		// scroll offset, survives tiles being added or changing shape.
+		// Use a non-lazy VStack keyed by structural grid shape inside
+		// AnyView so ScrollView preserves scroll offset while avoiding
+		// SwiftUI's LazyVStack(TupleView) ContiguousArray layout-cache
+		// crash when tiles are added or reflowed.
+		gridKey := fmt.Sprintf("grid-%d-%d", len(cards), cols)
 		return ui.ScrollView(
-			ui.LazyVGrid(columns, spacing, cards...).Padding(16).Erased(),
+			ui.VStack(rows...).Spacing(spacing).Padding(16).ID(gridKey).Erased(),
 		).Axes(ui.AxisVertical).FillSize()
 	}).FillSize()
 }
