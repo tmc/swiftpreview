@@ -45,6 +45,8 @@ swiftpreview list -json *.swift
 # Render all #Preview blocks to PNGs (defaults to hosting renderer with Display-P3; -inline prints inline images in iTerm2/Kitty)
 swiftpreview render -out /tmp/previews -width 640 -height 480 -scale 2 -scheme dark *.swift
 swiftpreview render -inline Card.swift
+swiftpreview render -transparent -fit Badge.swift
+swiftpreview render -metal Shaders.metal EffectCard.swift
 
 # Run declarative visual QA tests (// swiftpreview:assert, variants, audit, golden diffs)
 swiftpreview test -json .
@@ -81,7 +83,11 @@ swiftpreview render -dep DesignTokens.swift -dep Fixtures.swift Card.swift
 swiftpreview render -module ./Sources/Cards ./Sources/Cards/Card.swift
 ```
 
-Inside a Swift Package Manager project (`Package.swift`), AutoSPM automatically discovers sibling target `.swift` files and `.build/` search paths. You can also declare dependencies at the top of a preview file with `// swiftpreview:dep DesignTokens.swift`.
+Inside a Swift Package Manager project (`Package.swift`), AutoSPM automatically discovers sibling target `.swift` and `.metal` files and `.build/` search paths. You can also declare dependencies at the top of a preview file with `// swiftpreview:dep DesignTokens.swift` and `// swiftpreview:metal Shaders.metal`, or enable transparent-background capture with `-transparent` / `// swiftpreview:transparent`.
+
+### Metal shaders (`-metal` and `// swiftpreview:metal`)
+
+Pass `.metal` shader files via repeatable `-metal` (on `render`, `list`, `show`, `test`), via `// swiftpreview:metal Shaders.metal`, or via `-module <dir>` / AutoSPM discovery. `swiftpreview` compiles `.metal` sources into a cached `default.metallib` for SwiftUI `ShaderLibrary` (`.colorEffect`, `.layerEffect`, `.distortionEffect`) and `MTLDevice.makeLibrary(URL:)` (`SWIFTPREVIEW_METALLIB`), and `swiftpreview show` watches `.metal` files for live reload.
 
 ### Offscreen vs. live-window rendering
 
@@ -153,8 +159,8 @@ Configure your MCP client (Claude Code, Cursor, Antigravity, etc.) to launch `sw
 
 | Tool | Description |
 | --- | --- |
-| `list_previews` | Compile `.swift` files (with optional `dep_files` and `jobs`) and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
-| `render_preview` | Compile and render one `#Preview` (defaults to `renderer: "hosting"` and `color_space: "p3"`; supports `fit`, `at`, `frames`, `actions`, `variants`, `reference_png`, `audit`, `assert`, `spatial_graph`, `profile_graph`, `image_policy`, `export_format` (`png`/`pdf`/`apng`), `virtual_files`, `auto_spm`, `gallery_tile`, `agent_id`, `backend` (`direct`/`xcode`), `include_accessibility_tree`, `include_view_hierarchy`, `accessibility_mode`, `include_annotations`, `dep_files`, `jobs`, `show_window`), auto-publishing to a running `swiftpreview gallery` with live ghost cursors. |
+| `list_previews` | Compile `.swift` files (with optional `dep_files`, `metal_files`, and `jobs`) and list discovered `#Preview` entries (`index`, `name`, `location`, `file_id`, `line`). |
+| `render_preview` | Compile and render one `#Preview` (defaults to `renderer: "hosting"` and `color_space: "p3"`; supports `fit`, `transparent_background`, `metal_files`, `at`, `frames`, `actions`, `variants`, `reference_png`, `audit`, `assert`, `spatial_graph`, `profile_graph`, `image_policy`, `export_format` (`png`/`pdf`/`apng`), `virtual_files`, `auto_spm`, `gallery_tile`, `agent_id`, `backend` (`direct`/`xcode`), `include_accessibility_tree`, `include_view_hierarchy`, `accessibility_mode`, `include_annotations`, `dep_files`, `jobs`, `show_window`), auto-publishing to a running `swiftpreview gallery` with live ghost cursors. |
 | `render_all_previews` | Compile once and render every `#Preview` in the file set to PNGs in `out_dir` with `color_space` and `visual_lint` per preview. |
 | `edit_and_render` | Atomically edit a `.swift` file (`target`+`replacement` or `content`, with optional `rollback_on_error`), compile (returning structured SwiftUI diagnostics on failure), and return the rendered output, visual QA results, and optional trees/frames in a single round-trip. |
 | `compare_preview` | Compare two PNGs or render a `#Preview` against a `reference_png` using `internal/visualoracle` (`changed_pct`, `ssim`, `delta_e`, node-mapped `hotspots`, declarative `assert`, and optional diff heatmap image). |
