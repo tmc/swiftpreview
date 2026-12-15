@@ -78,18 +78,18 @@ func TestAutoColorSchemeAndLayoutDefaults(t *testing.T) {
 		p, err := normalizeRenderParams(
 			320, 240, 2, "auto", "hosting", false, "p3", "", nil,
 			false, false, false, false,
-			"window", true, "300ms", true, true,
+			"window", true, "300ms", true, true, true,
 		)
 		if err != nil {
 			t.Fatalf("normalizeRenderParams: %v", err)
 		}
-		if !p.schemeAuto || p.captureMode != "window" || !p.includeWindowChrome || p.settle != 300*time.Millisecond || !p.disableAnimations || !p.inactiveWindow {
+		if !p.schemeAuto || p.captureMode != "window" || !p.includeWindowChrome || p.settle != 300*time.Millisecond || !p.disableAnimations || !p.inactiveWindow || !p.transparentBackground {
 			t.Fatalf("unexpected renderParams: %+v", p)
 		}
 		if _, err := normalizeRenderParams(
 			320, 240, 2, "auto", "hosting", false, "p3", "", nil,
 			false, false, false, false,
-			"bogus", false, "", false, false,
+			"bogus", false, "", false, false, false,
 		); err == nil {
 			t.Fatal("expected error for invalid capture_mode")
 		}

@@ -33,9 +33,10 @@ type ComparePreviewInput struct {
 	Width          float64           `json:"width,omitempty" jsonschema:"Render width in points (default 640)"`
 	Height         float64           `json:"height,omitempty" jsonschema:"Render height in points (default 480)"`
 	Scale          float64           `json:"scale,omitempty" jsonschema:"Display scale factor (default 2)"`
-	ColorScheme    string            `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
-	Fit            bool              `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
-	PixelTolerance int               `json:"pixel_tolerance,omitempty" jsonschema:"Per-channel RGB tolerance 0..255 (default 2)"`
+	ColorScheme           string            `json:"color_scheme,omitempty" jsonschema:"Appearance: dark or light (default dark)"`
+	Fit                   bool              `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
+	TransparentBackground bool              `json:"transparent_background,omitempty" jsonschema:"Render with a transparent background (alpha=0 outside SwiftUI content bounds)"`
+	PixelTolerance        int               `json:"pixel_tolerance,omitempty" jsonschema:"Per-channel RGB tolerance 0..255 (default 2)"`
 	MaxChangedPct  float64           `json:"max_changed_pct,omitempty" jsonschema:"Maximum allowed changed pixel percentage for pass (default 0.5)"`
 	Assert         []string          `json:"assert,omitempty" jsonschema:"Optional visualoracle assertion expressions (e.g. 'ssim >= 0.98', 'delta_e <= 2.0')"`
 	HeatmapPath    string            `json:"heatmap_path,omitempty" jsonschema:"Optional output path for the diff heatmap PNG"`
@@ -102,6 +103,7 @@ func (st *state) handleComparePreview(ctx context.Context, args ComparePreviewIn
 			Scale:                    scale,
 			ColorScheme:              args.ColorScheme,
 			Fit:                      args.Fit,
+			TransparentBackground:    args.TransparentBackground,
 			IncludeAccessibilityTree: true,
 			ImagePolicy:              "never",
 		})

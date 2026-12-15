@@ -34,9 +34,10 @@ type renderOverrides struct {
 	Fit               bool
 	Scale             float64
 	ExplicitScale     bool
-	ColorSpace        string // non-empty when explicitly overridden to non-default (e.g. "srgb")
-	AccessibilityMode bool
-	Variant           string
+	ColorSpace            string // non-empty when explicitly overridden to non-default (e.g. "srgb")
+	AccessibilityMode     bool
+	TransparentBackground bool
+	Variant               string
 }
 
 // tags returns deterministic short tags for non-default explicit overrides.
@@ -89,6 +90,9 @@ func (o renderOverrides) appliedOverrides() []string {
 	}
 	if o.AccessibilityMode {
 		out = append(out, "accessibility_mode=true")
+	}
+	if o.TransparentBackground {
+		out = append(out, "transparent_background=true")
 	}
 	return out
 }

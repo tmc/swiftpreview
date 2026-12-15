@@ -47,6 +47,7 @@ type workerReq struct {
 	SettleMS                 int64             `json:"settle_ms,omitempty"`
 	DisableAnimations        bool              `json:"disable_animations,omitempty"`
 	InactiveWindow           bool              `json:"inactive_window,omitempty"`
+	TransparentBackground    bool              `json:"transparent_background,omitempty"`
 	WaitMS                   int64             `json:"wait_ms,omitempty"`
 	FramesMS                 []int64           `json:"frames_ms,omitempty"`
 	Actions                  []workerActionReq `json:"actions,omitempty"`

@@ -23,8 +23,9 @@ type renderOverrides struct {
 	CaptureMode         string
 	IncludeWindowChrome bool
 	Settle              string
-	DisableAnimations   bool
-	InactiveWindow      bool
+	DisableAnimations     bool
+	InactiveWindow        bool
+	TransparentBackground bool
 }
 
 func (o renderOverrides) tags() []string {
@@ -92,6 +93,9 @@ func (o renderOverrides) appliedOverrides() []string {
 	}
 	if o.InactiveWindow {
 		out = append(out, "inactive_window=true")
+	}
+	if o.TransparentBackground {
+		out = append(out, "transparent_background=true")
 	}
 	return out
 }

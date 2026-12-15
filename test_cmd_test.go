@@ -20,6 +20,7 @@ import SwiftUI
 // swiftpreview:variants light,dark,large
 // swiftpreview:assert no_placeholders
 // swiftpreview:size 400x300
+// swiftpreview:transparent
 #Preview("Card") {
     Text("Hello")
 }
@@ -36,8 +37,11 @@ import SwiftUI
 	if !reflect.DeepEqual(fileLevel.Assertions, []string{"not_blank"}) {
 		t.Errorf("fileLevel assertions = %v, want [not_blank]", fileLevel.Assertions)
 	}
+	if fileLevel.Transparent {
+		t.Errorf("fileLevel.Transparent = true, want false")
+	}
 
-	card := mergePragmas(fileLevel, perLine[9])
+	card := mergePragmas(fileLevel, perLine[10])
 	if !reflect.DeepEqual(card.Variants, []string{"light", "dark", "large"}) {
 		t.Errorf("card variants = %v, want [light dark large]", card.Variants)
 	}
@@ -47,10 +51,16 @@ import SwiftUI
 	if card.Width != 400 || card.Height != 300 {
 		t.Errorf("card size = %gx%g, want 400x300", card.Width, card.Height)
 	}
+	if !card.Transparent {
+		t.Errorf("card.Transparent = false, want true")
+	}
 
-	badge := mergePragmas(fileLevel, perLine[14])
+	badge := mergePragmas(fileLevel, perLine[15])
 	if badge.AuditLevel != "AAA" {
 		t.Errorf("badge audit level = %q, want AAA", badge.AuditLevel)
+	}
+	if badge.Transparent {
+		t.Errorf("badge.Transparent = true, want false")
 	}
 }
 

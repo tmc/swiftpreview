@@ -6,6 +6,10 @@ import (
 	"bytes"
 	"encoding/base64"
 	"errors"
+	"image/png"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -168,5 +172,88 @@ func TestRenderFormatWorkerCrash(t *testing.T) {
 	got := formatWorkerCrash(errors.New("signal: trace/BPT trap"), "noise\nSwiftUI/TableViewListCore_Mac2.swift:5556: Fatal error: Unexpectedly found nil\n0x1234")
 	if !strings.Contains(got, "Fatal error: Unexpectedly found nil") {
 		t.Errorf("formatWorkerCrash = %q, want fatal error line", got)
+	}
+}
+
+func TestRenderTransparentCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping CLI render integration test in short mode")
+	}
+
+	ov := renderOverrides{TransparentBackground: true}
+	if got := ov.appliedOverrides(); !reflect.DeepEqual(got, []string{"transparent_background=true"}) {
+		t.Errorf("appliedOverrides() = %v, want [transparent_background=true]", got)
+	}
+
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "swiftpreview")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build swiftpreview: %v\n%s", err, out)
+	}
+
+	swiftSrc := `import SwiftUI
+
+#Preview("Orb") {
+    Circle()
+        .fill(Color.blue)
+        .frame(width: 80, height: 80)
+        .padding(20)
+        .frame(width: 120, height: 120)
+}
+`
+	swiftFile := filepath.Join(dir, "Orb.swift")
+	if err := os.WriteFile(swiftFile, []byte(swiftSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"hosting", "window"} {
+		t.Run(mode, func(t *testing.T) {
+			outPNG := filepath.Join(dir, "orb_"+mode+".png")
+			cmd := exec.Command(bin, "render",
+				"-transparent",
+				"-capture-mode", mode,
+				"-width", "120",
+				"-height", "120",
+				"-scale", "2",
+				"-out-file", outPNG,
+				swiftFile,
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("swiftpreview render (%s): %v\n%s", mode, err, out)
+			}
+
+			raw, err := os.ReadFile(outPNG)
+			if err != nil {
+				t.Fatalf("read %s: %v", outPNG, err)
+			}
+			img, err := png.Decode(bytes.NewReader(raw))
+			if err != nil {
+				t.Fatalf("decode %s: %v", outPNG, err)
+			}
+			b := img.Bounds()
+			if b.Dx() != 240 || b.Dy() != 240 {
+				t.Fatalf("mode=%s bounds = %v, want 240x240", mode, b)
+			}
+
+			for _, pt := range [][2]int{
+				{b.Min.X, b.Min.Y},
+				{b.Max.X - 1, b.Min.Y},
+				{b.Min.X, b.Max.Y - 1},
+				{b.Max.X - 1, b.Max.Y - 1},
+			} {
+				r, g, bl, a := img.At(pt[0], pt[1]).RGBA()
+				if a != 0 {
+					t.Errorf("mode=%s corner (%d,%d) RGBA=(%d,%d,%d,%d), want A==0",
+						mode, pt[0], pt[1], r>>8, g>>8, bl>>8, a>>8)
+				}
+			}
+
+			cx, cy := b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2
+			_, _, _, ca := img.At(cx, cy).RGBA()
+			if ca == 0 {
+				t.Errorf("mode=%s center (%d,%d) has A==0, want A>0", mode, cx, cy)
+			}
+		})
 	}
 }

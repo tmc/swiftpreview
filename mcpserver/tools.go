@@ -115,6 +115,7 @@ type RenderPreviewInput struct {
 	Settle                   string               `json:"settle,omitempty" jsonschema:"Optional max duration to poll until consecutive frames converge (e.g. 500ms)"`
 	DisableAnimations        bool                 `json:"disable_animations,omitempty" jsonschema:"Disable implicit Core Animation / AppKit animations during capture"`
 	InactiveWindow           bool                 `json:"inactive_window,omitempty" jsonschema:"Render with inactive offscreen window appearance instead of active key appearance"`
+	TransparentBackground    bool                 `json:"transparent_background,omitempty" jsonschema:"Render with a transparent background (alpha=0 outside SwiftUI content bounds)"`
 	Fit                      bool                 `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
 	ColorSpace               string               `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
 	At                       string               `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
@@ -241,9 +242,10 @@ type RenderAllPreviewsInput struct {
 	CaptureMode         string   `json:"capture_mode,omitempty" jsonschema:"Hosting capture mode: hosting (default), layer, or window"`
 	IncludeWindowChrome bool     `json:"include_window_chrome,omitempty" jsonschema:"Host in a titled NSWindow and capture titlebar, .navigationTitle, and toolbar chrome"`
 	Settle              string   `json:"settle,omitempty" jsonschema:"Optional max duration to poll until consecutive frames converge (e.g. 500ms)"`
-	DisableAnimations   bool     `json:"disable_animations,omitempty" jsonschema:"Disable implicit Core Animation / AppKit animations during capture"`
-	InactiveWindow      bool     `json:"inactive_window,omitempty" jsonschema:"Render with inactive offscreen window appearance"`
-	Fit                 bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to each view's intrinsic fittingSize"`
+	DisableAnimations     bool     `json:"disable_animations,omitempty" jsonschema:"Disable implicit Core Animation / AppKit animations during capture"`
+	InactiveWindow        bool     `json:"inactive_window,omitempty" jsonschema:"Render with inactive offscreen window appearance"`
+	TransparentBackground bool     `json:"transparent_background,omitempty" jsonschema:"Render with a transparent background (alpha=0 outside SwiftUI content bounds)"`
+	Fit                   bool     `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to each view's intrinsic fittingSize"`
 	ColorSpace          string   `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
 	At                  string   `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
 	GalleryTile         string   `json:"gallery_tile,omitempty" jsonschema:"Optional tile ID prefix for gallery publishing (tile IDs become <prefix>-<file-stem>-<name-slug>)"`
@@ -311,6 +313,7 @@ type EditAndRenderInput struct {
 	Settle                   string               `json:"settle,omitempty" jsonschema:"Optional max duration to poll until consecutive frames converge (e.g. 500ms)"`
 	DisableAnimations        bool                 `json:"disable_animations,omitempty" jsonschema:"Disable implicit Core Animation / AppKit animations during capture"`
 	InactiveWindow           bool                 `json:"inactive_window,omitempty" jsonschema:"Render with inactive offscreen window appearance"`
+	TransparentBackground    bool                 `json:"transparent_background,omitempty" jsonschema:"Render with a transparent background (alpha=0 outside SwiftUI content bounds)"`
 	Fit                      bool                 `json:"fit,omitempty" jsonschema:"Auto-fit output dimensions to the view's intrinsic fittingSize"`
 	ColorSpace               string               `json:"color_space,omitempty" jsonschema:"Output ICC color space: p3 (default, Display-P3) or srgb"`
 	At                       string               `json:"at,omitempty" jsonschema:"Optional wait duration before snapshot (for example 0.5s or 250ms)"`
@@ -599,6 +602,7 @@ func (st *state) renderPreviewCore(ctx context.Context, prog *progressNotifier, 
 		args.Settle,
 		args.DisableAnimations,
 		args.InactiveWindow,
+		args.TransparentBackground,
 	)
 	if err != nil {
 		return nil, RenderPreviewOutput{}, nil, err
@@ -670,9 +674,10 @@ func (st *state) renderPreviewCore(ctx context.Context, prog *progressNotifier, 
 		AccessibilityMode:   args.AccessibilityMode,
 		CaptureMode:         strings.TrimSpace(args.CaptureMode),
 		IncludeWindowChrome: args.IncludeWindowChrome,
-		Settle:              strings.TrimSpace(args.Settle),
-		DisableAnimations:   args.DisableAnimations,
-		InactiveWindow:      args.InactiveWindow,
+		Settle:                strings.TrimSpace(args.Settle),
+		DisableAnimations:     args.DisableAnimations,
+		InactiveWindow:        args.InactiveWindow,
+		TransparentBackground: args.TransparentBackground,
 	}
 	appliedOverrides := overrides.appliedOverrides()
 
@@ -1183,7 +1188,7 @@ func (st *state) handleRenderAllPreviews(ctx context.Context, prog *progressNoti
 	baseParams, err := normalizeRenderParams(
 		args.Width, args.Height, args.Scale, args.ColorScheme, args.Renderer, args.Fit, args.ColorSpace, args.At, nil,
 		false, false, false, false,
-		args.CaptureMode, args.IncludeWindowChrome, args.Settle, args.DisableAnimations, args.InactiveWindow,
+		args.CaptureMode, args.IncludeWindowChrome, args.Settle, args.DisableAnimations, args.InactiveWindow, args.TransparentBackground,
 	)
 	if err != nil {
 		return nil, RenderAllPreviewsOutput{}, err
@@ -1240,9 +1245,10 @@ func (st *state) handleRenderAllPreviews(ctx context.Context, prog *progressNoti
 		ColorSpace:          strings.TrimSpace(args.ColorSpace),
 		CaptureMode:         strings.TrimSpace(args.CaptureMode),
 		IncludeWindowChrome: args.IncludeWindowChrome,
-		Settle:              strings.TrimSpace(args.Settle),
-		DisableAnimations:   args.DisableAnimations,
-		InactiveWindow:      args.InactiveWindow,
+		Settle:                strings.TrimSpace(args.Settle),
+		DisableAnimations:     args.DisableAnimations,
+		InactiveWindow:        args.InactiveWindow,
+		TransparentBackground: args.TransparentBackground,
 	}
 	applied := overrides.appliedOverrides()
 
@@ -1442,6 +1448,7 @@ func (st *state) handleEditAndRender(ctx context.Context, prog *progressNotifier
 		Settle:                   args.Settle,
 		DisableAnimations:        args.DisableAnimations,
 		InactiveWindow:           args.InactiveWindow,
+		TransparentBackground:    args.TransparentBackground,
 		Fit:                      args.Fit,
 		ColorSpace:               args.ColorSpace,
 		At:                       args.At,
@@ -1488,6 +1495,7 @@ type renderParams struct {
 	settle                   time.Duration
 	disableAnimations        bool
 	inactiveWindow           bool
+	transparentBackground    bool
 	fit                      bool
 	colorSpace               string
 	wait                     time.Duration
@@ -1591,6 +1599,7 @@ func (st *state) renderEntry(ctx context.Context, dylibPath, outPath string, ind
 			SettleMS:                 params.settle.Milliseconds(),
 			DisableAnimations:        params.disableAnimations,
 			InactiveWindow:           params.inactiveWindow,
+			TransparentBackground:    params.transparentBackground,
 			WaitMS:                   params.wait.Milliseconds(),
 			FramesMS:                 framesMS,
 			Actions:                  params.workerActions,
@@ -1678,6 +1687,7 @@ func (st *state) renderEntry(ctx context.Context, dylibPath, outPath string, ind
 			Settle:                   params.settle,
 			DisableAnimations:        params.disableAnimations,
 			InactiveWindow:           params.inactiveWindow,
+			TransparentBackground:    params.transparentBackground,
 			Wait:                     params.wait,
 			Dark:                     params.scheme == ui.ColorSchemeDark,
 			IncludeAccessibilityTree: params.includeAccessibilityTree,
@@ -1869,6 +1879,9 @@ func (st *state) renderEntryLegacyWorker(ctx context.Context, dylibPath, outPath
 	}
 	if params.accessibilityMode {
 		fullArgs = append(fullArgs, "-accessibility-mode")
+	}
+	if params.transparentBackground {
+		fullArgs = append(fullArgs, "-transparent")
 	}
 	if len(params.frames) > 0 {
 		parts := make([]string, len(params.frames))
@@ -2154,7 +2167,7 @@ func selectPreviewInfo(previews []PreviewInfo, name string, index int) (int, Pre
 	return index, previews[index], nil
 }
 
-func normalizeRenderParams(width, height, scale float64, colorScheme, renderer string, fit bool, colorSpace, at string, frames []string, includeAccessibilityTree, includeViewHierarchy, accessibilityMode, profileGraph bool, captureMode string, includeWindowChrome bool, settle string, disableAnimations, inactiveWindow bool) (renderParams, error) {
+func normalizeRenderParams(width, height, scale float64, colorScheme, renderer string, fit bool, colorSpace, at string, frames []string, includeAccessibilityTree, includeViewHierarchy, accessibilityMode, profileGraph bool, captureMode string, includeWindowChrome bool, settle string, disableAnimations, inactiveWindow, transparentBackground bool) (renderParams, error) {
 	w := width
 	if w <= 0 {
 		w = defaultWidth
@@ -2249,6 +2262,7 @@ func normalizeRenderParams(width, height, scale float64, colorScheme, renderer s
 		settle:                   settleDur,
 		disableAnimations:        disableAnimations,
 		inactiveWindow:           inactiveWindow,
+		transparentBackground:    transparentBackground,
 		fit:                      fit,
 		colorSpace:               cs,
 		wait:                     wait,

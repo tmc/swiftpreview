@@ -233,7 +233,7 @@ func usage() {
   swiftpreview mcp [-window] [-ax=true] [-xcode-skills] [-cache-dir dir] [-ctl-socket path] [file.swift ...]
   swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] [-ctl-socket path] <file.swift ...>
   swiftpreview gallery [-name NAME] [-state dir] [-list] [-ensure] [-scheme dark] [-ctl-socket path]
-  swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-include-deps] [-module dir] [-width W] [-height H] [-fit] [-scale 2] [-scheme auto|dark|light] [-renderer hosting] [-capture-mode hosting|layer|window] [-window-chrome] [-settle dur] [-disable-animations] [-inactive-window] [-color-space p3] [-at dur] [-frames csv] [-timeout dur] [-lint] [-inline] [-dep file.swift] [-gallery NAME] [-gallery-tile id] [-fail-on-publish] [-json] <file.swift ...>
+  swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-include-deps] [-module dir] [-width W] [-height H] [-fit] [-scale 2] [-scheme auto|dark|light] [-renderer hosting] [-capture-mode hosting|layer|window] [-window-chrome] [-transparent] [-settle dur] [-disable-animations] [-inactive-window] [-color-space p3] [-at dur] [-frames csv] [-timeout dur] [-lint] [-inline] [-dep file.swift] [-gallery NAME] [-gallery-tile id] [-fail-on-publish] [-json] <file.swift ...>
   swiftpreview test [-json] [-junit path] [-golden-dir dir] [-update] [-dep file.swift] [-jobs N] [path ...]
   swiftpreview list [-json] [-include-deps] [-module dir] [-dep file.swift] [-jobs N] <file.swift ...>
   swiftpreview ctl [-socket path] [-gallery NAME] [-timeout dur] <ping|status|select|scheme|reload|screenshot|tiles|tile-upsert|tile-upsert-batch|tile-upsert-dir|tile-remove|cursor|cursors|annotations|annotate|clear-annotations> [args]
@@ -603,6 +603,7 @@ func runRender(args []string) error {
 	rendererName := fs.String("renderer", "hosting", "offscreen renderer: hosting or imagerenderer")
 	captureMode := fs.String("capture-mode", "", "hosting capture backend: hosting (default; auto-promotes NSSplitView and sheets/popovers to window), layer, or window (required for antialiased Capsule/RoundedRectangle strokes)")
 	windowChrome := fs.Bool("window-chrome", false, "include titled NSWindow frame, navigationTitle, and toolbar chrome")
+	transparent := fs.Bool("transparent", false, "render with a transparent background (alpha=0 outside SwiftUI content bounds)")
 	settleStr := fs.String("settle", "", "poll frames up to this duration until two consecutive captures converge (e.g. 500ms)")
 	disableAnimations := fs.Bool("disable-animations", false, "disable implicit CoreAnimation/AppKit animations during still capture")
 	inactiveWindow := fs.Bool("inactive-window", false, "render offscreen window with inactive/unfocused appearance")
@@ -696,7 +697,7 @@ Flags:
 		case "color-space":
 			explicitColorSpace = true
 			pngFlags = append(pngFlags, "-color-space")
-		case "out", "out-file", "json", "at", "frames", "renderer", "capture-mode", "window-chrome", "settle", "disable-animations", "inactive-window", "accessibility-tree", "view-hierarchy", "accessibility-mode", "inline":
+		case "out", "out-file", "json", "at", "frames", "renderer", "capture-mode", "window-chrome", "transparent", "settle", "disable-animations", "inactive-window", "accessibility-tree", "view-hierarchy", "accessibility-mode", "inline":
 			pngFlags = append(pngFlags, "-"+f.Name)
 		}
 	})
@@ -941,13 +942,14 @@ Flags:
 		effW, effH, effFit := resolveRenderSize(e, *width, *height, explicitWidth, explicitHeight, *fit, explicitFit)
 
 		overrides := renderOverrides{
-			Width:             effW,
-			Height:            effH,
-			ExplicitSize:      explicitWidth || explicitHeight,
-			Fit:               effFit,
-			Scale:             *scale,
-			ExplicitScale:     explicitScale,
-			AccessibilityMode: *accessibilityMode,
+			Width:                 effW,
+			Height:                effH,
+			ExplicitSize:          explicitWidth || explicitHeight,
+			Fit:                   effFit,
+			Scale:                 *scale,
+			ExplicitScale:         explicitScale,
+			AccessibilityMode:     *accessibilityMode,
+			TransparentBackground: *transparent,
 		}
 		if explicitScheme && reqScheme != "auto" {
 			overrides.ColorScheme = effScheme
@@ -991,6 +993,7 @@ Flags:
 				SettleMS:                 settleDur.Milliseconds(),
 				DisableAnimations:        *disableAnimations,
 				InactiveWindow:           *inactiveWindow,
+				TransparentBackground:    *transparent,
 			}, *timeout)
 			rMS := time.Since(rStart).Milliseconds()
 			totalRenderMS += rMS
@@ -1090,6 +1093,7 @@ Flags:
 			SettleMS:                 settleDur.Milliseconds(),
 			DisableAnimations:        *disableAnimations,
 			InactiveWindow:           *inactiveWindow,
+			TransparentBackground:    *transparent,
 		}
 		wResp, wErr := worker.do(req, *timeout)
 
@@ -1278,6 +1282,7 @@ func runRenderDylib(args []string) error {
 	accessibilityMode := fs.Bool("accessibility-mode", false, "enable accessibility mode (high-contrast appearance) and capture accessibility tree")
 	captureMode := fs.String("capture-mode", "", "hosting capture backend: hosting, layer, or window")
 	windowChrome := fs.Bool("window-chrome", false, "include titled NSWindow frame and toolbar chrome")
+	transparent := fs.Bool("transparent", false, "render with a transparent background (alpha=0 outside SwiftUI content bounds)")
 	settle := fs.Duration("settle", 0, "poll frames up to this duration until two consecutive captures converge")
 	disableAnimations := fs.Bool("disable-animations", false, "disable implicit CoreAnimation/AppKit animations during capture")
 	inactiveWindow := fs.Bool("inactive-window", false, "render offscreen window with inactive appearance")
@@ -1365,6 +1370,7 @@ func runRenderDylib(args []string) error {
 			Settle:                   *settle,
 			DisableAnimations:        *disableAnimations,
 			InactiveWindow:           *inactiveWindow,
+			TransparentBackground:    *transparent,
 		}
 
 		if len(frameOffsets) > 0 {

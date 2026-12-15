@@ -23,12 +23,13 @@ import (
 )
 
 type previewPragmas struct {
-	Assertions []string
-	Variants   []string
-	Audit      bool
-	AuditLevel string // "AA" or "AAA"
-	Width      float64
-	Height     float64
+	Assertions  []string
+	Variants    []string
+	Audit       bool
+	AuditLevel  string // "AA" or "AAA"
+	Width       float64
+	Height      float64
+	Transparent bool
 }
 
 type testCaseResult struct {
@@ -90,6 +91,7 @@ func runTest(args []string) error {
 	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
 	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
 	autoSPM := fs.Bool("auto-spm", true, "auto-discover SwiftPM package context")
+	transparent := fs.Bool("transparent", false, "render previews with a transparent background")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file (repeatable)")
 	var metalFiles stringSliceFlag
@@ -177,6 +179,9 @@ func runTest(args []string) error {
 			for _, item := range entries {
 				e := item.Entry
 				p := mergePragmas(filePragmas, linePragmas[e.Line])
+				if *transparent {
+					p.Transparent = true
+				}
 				variants := p.Variants
 				if len(variants) == 0 {
 					variants = []string{""}
@@ -324,6 +329,7 @@ func runSinglePreviewTestCase(file string, idx int, e *preview.Entry, p previewP
 		Dark:                     dark,
 		IncludeAccessibilityTree: p.Audit || len(p.Assertions) > 0 || goldenDir != "",
 		AccessibilityMode:        axMode,
+		TransparentBackground:    p.Transparent,
 	})
 	tc.DurationMS = time.Since(start).Milliseconds()
 	if rErr != nil {
@@ -609,17 +615,25 @@ func applyPragmaLine(p *previewPragmas, directive string) {
 			p.Width = w
 			p.Height = h
 		}
+	case "transparent":
+		switch strings.ToLower(val) {
+		case "false", "0", "off", "no":
+			p.Transparent = false
+		default:
+			p.Transparent = true
+		}
 	}
 }
 
 func mergePragmas(base, over previewPragmas) previewPragmas {
 	out := previewPragmas{
-		Assertions: append(append([]string(nil), base.Assertions...), over.Assertions...),
-		Variants:   append(append([]string(nil), base.Variants...), over.Variants...),
-		Audit:      base.Audit || over.Audit,
-		AuditLevel: base.AuditLevel,
-		Width:      base.Width,
-		Height:     base.Height,
+		Assertions:  append(append([]string(nil), base.Assertions...), over.Assertions...),
+		Variants:    append(append([]string(nil), base.Variants...), over.Variants...),
+		Audit:       base.Audit || over.Audit,
+		AuditLevel:  base.AuditLevel,
+		Width:       base.Width,
+		Height:      base.Height,
+		Transparent: base.Transparent || over.Transparent,
 	}
 	if over.AuditLevel != "" {
 		out.AuditLevel = over.AuditLevel

@@ -55,6 +55,7 @@ type workerRequest struct {
 	SettleMS                 int64          `json:"settle_ms,omitempty"`
 	DisableAnimations        bool           `json:"disable_animations,omitempty"`
 	InactiveWindow           bool           `json:"inactive_window,omitempty"`
+	TransparentBackground    bool           `json:"transparent_background,omitempty"`
 }
 
 type workerFrameResult struct {
@@ -225,6 +226,7 @@ func handleWorkerRequest(req workerRequest, loadBundle func(string) (*preview.Bu
 			Settle:                   time.Duration(req.SettleMS) * time.Millisecond,
 			DisableAnimations:        req.DisableAnimations,
 			InactiveWindow:           req.InactiveWindow,
+			TransparentBackground:    req.TransparentBackground,
 		}
 		view := entries[req.Index].View().ColorScheme(scheme)
 
