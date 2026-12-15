@@ -736,16 +736,24 @@ func (w *liveWindow) view() ui.View {
 			Help("Export PNG snapshot"),
 	).Spacing(10).PaddingEdges(ui.EdgeHorizontal, 16).PaddingEdges(ui.EdgeVertical, 10)
 
+	// Keep the last successful preview mounted while an edit fails. Use a
+	// separate diagnostic pane so the preview's identity and @State survive.
 	var stage ui.View
+	hasPreview := sel >= 0 && sel < len(entries)
+	diagnostic := ui.ScrollView(
+		ui.Text(errText).
+			Font(ui.FontSystemDesign(12, ui.WeightRegular, ui.FontDesignMonospaced)).
+			ForegroundStyle(ui.ColorRed).
+			Padding(12),
+	)
+	var diagnosticHeight float64
+	if errText != "" && hasPreview {
+		diagnosticHeight = 96
+	}
 	switch {
-	case errText != "":
-		stage = ui.ScrollView(
-			ui.Text(errText).
-				Font(ui.FontSystemDesign(12, ui.WeightRegular, ui.FontDesignMonospaced)).
-				ForegroundStyle(ui.ColorRed).
-				Padding(16),
-		).FillSize()
-	case sel >= 0 && sel < len(entries):
+	case errText != "" && !hasPreview:
+		stage = diagnostic.FillSize()
+	case hasPreview:
 		preview := entries[sel].View().ID(fmt.Sprintf("preview-%d-%d", w.swapSeq.Load(), sel))
 		// A scroll view proposes no size along its axes, which would shrink
 		// flexible previews (maxWidth/maxHeight .infinity) to their ideal
@@ -820,6 +828,7 @@ func (w *liveWindow) view() ui.View {
 		toolbar,
 		ui.Divider(),
 		stage,
+		diagnostic.FrameHeight(diagnosticHeight).Clipped(),
 	).Spacing(0).FillSize().BackgroundColor(detailBg)
 
 	// HStack split keeps the preview in the same SwiftUI AttributeGraph across
