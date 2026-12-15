@@ -24,6 +24,7 @@ type ComparePreviewInput struct {
 	CandidatePNG   string            `json:"candidate_png,omitempty" jsonschema:"Optional path to an existing candidate PNG image (if omitted, files are compiled and rendered)"`
 	Files          []string          `json:"files,omitempty" jsonschema:"Paths to .swift source files to render when candidate_png is omitted"`
 	DepFiles       []string          `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files"`
+	MetalFiles     []string          `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into default.metallib"`
 	VirtualFiles   map[string]string `json:"virtual_files,omitempty" jsonschema:"Optional unsaved in-memory Swift source overlays keyed by file path"`
 	AutoSPM        *bool             `json:"auto_spm,omitempty" jsonschema:"Enable zero-config SwiftPM discovery (default true)"`
 	Jobs           int               `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
@@ -90,6 +91,7 @@ func (st *state) handleComparePreview(ctx context.Context, args ComparePreviewIn
 		_, rOut, nodes, err := st.renderPreviewCore(ctx, nil, RenderPreviewInput{
 			Files:                    args.Files,
 			DepFiles:                 args.DepFiles,
+			MetalFiles:               args.MetalFiles,
 			VirtualFiles:             args.VirtualFiles,
 			AutoSPM:                  args.AutoSPM,
 			Jobs:                     args.Jobs,

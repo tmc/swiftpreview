@@ -64,6 +64,7 @@ type RenderedFrame struct {
 type ListPreviewsInput struct {
 	Files            []string          `json:"files" jsonschema:"Paths to one or more .swift source files"`
 	DepFiles         []string          `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	MetalFiles       []string          `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into a companion default.metallib for ShaderLibrary and MTLDevice use"`
 	VirtualFiles     map[string]string `json:"virtual_files,omitempty" jsonschema:"Optional unsaved in-memory Swift source overlays keyed by file path"`
 	AutoSPM          *bool             `json:"auto_spm,omitempty" jsonschema:"Enable zero-config SwiftPM discovery (default true)"`
 	IncludeDeps      bool              `json:"include_deps,omitempty" jsonschema:"Include #Preview blocks declared in dep_files / SPM siblings (default false)"`
@@ -90,6 +91,7 @@ type ListPreviewsOutput struct {
 type RenderPreviewInput struct {
 	Files                    []string             `json:"files" jsonschema:"Paths to one or more .swift source files"`
 	DepFiles                 []string             `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	MetalFiles               []string             `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into a companion default.metallib for ShaderLibrary and MTLDevice use"`
 	VirtualFiles             map[string]string    `json:"virtual_files,omitempty" jsonschema:"Optional unsaved in-memory Swift source overlays keyed by file path"`
 	AutoSPM                  *bool                `json:"auto_spm,omitempty" jsonschema:"Enable zero-config SwiftPM discovery (default true)"`
 	IncludeDeps              bool                 `json:"include_deps,omitempty" jsonschema:"Include #Preview blocks declared in dep_files / SPM siblings (default false)"`
@@ -186,6 +188,7 @@ type RenderPreviewOutput struct {
 type ShowPreviewInput struct {
 	Files         []string `json:"files" jsonschema:"Paths to one or more .swift source files"`
 	DepFiles      []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	MetalFiles    []string `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into a companion default.metallib for ShaderLibrary and MTLDevice use"`
 	IncludeDeps   bool     `json:"include_deps,omitempty" jsonschema:"Include #Preview blocks declared in dep_files / SPM siblings (default false)"`
 	Jobs          int      `json:"jobs,omitempty" jsonschema:"Optional max swift-frontend compilation threads"`
 	Name          string   `json:"name,omitempty" jsonschema:"Optional #Preview display name to show"`
@@ -218,6 +221,7 @@ type ShowPreviewOutput struct {
 type RenderAllPreviewsInput struct {
 	Files               []string `json:"files" jsonschema:"Paths to one or more .swift source files"`
 	DepFiles            []string `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	MetalFiles          []string `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into a companion default.metallib for ShaderLibrary and MTLDevice use"`
 	AutoSPM             *bool    `json:"auto_spm,omitempty" jsonschema:"Enable zero-config SwiftPM discovery (default true)"`
 	IncludeDeps         bool     `json:"include_deps,omitempty" jsonschema:"Include #Preview blocks declared in dep_files / SPM siblings (default false)"`
 	DisableHotPatch     *bool    `json:"disable_hot_patch,omitempty" jsonschema:"Disable live hot-patch compiler flags (default true for offscreen)"`
@@ -279,6 +283,7 @@ type EditAndRenderInput struct {
 	File                     string               `json:"file" jsonschema:"Path to the .swift file to edit"`
 	Files                    []string             `json:"files,omitempty" jsonschema:"Optional full list of .swift files to compile together (defaults to [file])"`
 	DepFiles                 []string             `json:"dep_files,omitempty" jsonschema:"Optional shared .swift dependency files precompiled and cached separately for fast incremental builds"`
+	MetalFiles               []string             `json:"metal_files,omitempty" jsonschema:"Optional .metal shader source files compiled into a companion default.metallib for ShaderLibrary and MTLDevice use"`
 	VirtualFiles             map[string]string    `json:"virtual_files,omitempty" jsonschema:"Optional unsaved in-memory Swift source overlays keyed by file path"`
 	AutoSPM                  *bool                `json:"auto_spm,omitempty" jsonschema:"Enable zero-config SwiftPM discovery (default true)"`
 	IncludeDeps              bool                 `json:"include_deps,omitempty" jsonschema:"Include #Preview blocks declared in dep_files / SPM siblings (default false)"`
@@ -346,6 +351,7 @@ func (st *state) registerPreviewTools(s *mcp.Server) {
 			disableHotPatch = *args.DisableHotPatch
 		}
 		cb, compileMS, cached, err := st.resolveBundleWithOptions(ctx, args.Files, args.DepFiles, args.Jobs, false, bundleCompileOpts{
+			MetalFiles:       args.MetalFiles,
 			VirtualFiles:     args.VirtualFiles,
 			AutoSPM:          autoSPM,
 			DisableHotPatch:  disableHotPatch,
@@ -415,6 +421,7 @@ func (st *state) handleShowPreview(ctx context.Context, prog *progressNotifier, 
 
 	if st.opts.OnShowPreview != nil {
 		cb, compileMS, cached, err := st.resolveBundleWithOptions(ctx, args.Files, args.DepFiles, args.Jobs, true, bundleCompileOpts{
+			MetalFiles:      args.MetalFiles,
 			AutoSPM:         true,
 			DisableHotPatch: false,
 			Progress:        prog,
@@ -461,6 +468,7 @@ func (st *state) handleShowPreview(ctx context.Context, prog *progressNotifier, 
 	}
 
 	cb, compileMS, cached, err := st.resolveBundleWithOptions(ctx, args.Files, args.DepFiles, args.Jobs, false, bundleCompileOpts{
+		MetalFiles:      args.MetalFiles,
 		AutoSPM:         true,
 		DisableHotPatch: true,
 		Progress:        prog,
@@ -595,6 +603,9 @@ func (st *state) renderPreviewCore(ctx context.Context, prog *progressNotifier, 
 	if err != nil {
 		return nil, RenderPreviewOutput{}, nil, err
 	}
+	if params.captureMode == "" && params.renderer == "hosting" && len(args.MetalFiles) > 0 {
+		params.captureMode = "window"
+	}
 	params.actions = uiActions
 	params.workerActions = workerActions
 	params.exportFormat = exportFmt
@@ -610,6 +621,7 @@ func (st *state) renderPreviewCore(ctx context.Context, prog *progressNotifier, 
 		disableHotPatch = *args.DisableHotPatch
 	}
 	cb, compileMS, cached, err := st.resolveBundleWithOptions(ctx, args.Files, args.DepFiles, args.Jobs, wantsWindow, bundleCompileOpts{
+		MetalFiles:       args.MetalFiles,
 		VirtualFiles:     args.VirtualFiles,
 		AutoSPM:          autoSPM,
 		DisableHotPatch:  disableHotPatch,
@@ -1176,6 +1188,9 @@ func (st *state) handleRenderAllPreviews(ctx context.Context, prog *progressNoti
 	if err != nil {
 		return nil, RenderAllPreviewsOutput{}, err
 	}
+	if baseParams.captureMode == "" && baseParams.renderer == "hosting" && len(args.MetalFiles) > 0 {
+		baseParams.captureMode = "window"
+	}
 	autoSPM := true
 	if args.AutoSPM != nil {
 		autoSPM = *args.AutoSPM
@@ -1185,6 +1200,7 @@ func (st *state) handleRenderAllPreviews(ctx context.Context, prog *progressNoti
 		disableHotPatch = *args.DisableHotPatch
 	}
 	cb, compileMS, cached, err := st.resolveBundleWithOptions(ctx, args.Files, args.DepFiles, args.Jobs, false, bundleCompileOpts{
+		MetalFiles:       args.MetalFiles,
 		AutoSPM:          autoSPM,
 		DisableHotPatch:  disableHotPatch,
 		NoDebug:          args.NoDebug,
@@ -1402,6 +1418,7 @@ func (st *state) handleEditAndRender(ctx context.Context, prog *progressNotifier
 	res, out, err := st.handleRenderPreviewWithProgress(ctx, prog, RenderPreviewInput{
 		Files:                    compileFiles,
 		DepFiles:                 args.DepFiles,
+		MetalFiles:               args.MetalFiles,
 		VirtualFiles:             args.VirtualFiles,
 		AutoSPM:                  args.AutoSPM,
 		IncludeDeps:              args.IncludeDeps,

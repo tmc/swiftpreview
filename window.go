@@ -45,6 +45,7 @@ func applyAppAppearance(dark bool) {
 type liveWindow struct {
 	files         []string
 	depFiles      []string
+	metalFiles    []string
 	cacheDir      string
 	jobs          int
 	mu            sync.Mutex
@@ -236,6 +237,7 @@ func (w *liveWindow) reload() error {
 		ModuleName: modName,
 		Salt:       fmt.Sprintf("w%d", seq),
 		DepFiles:   w.depFiles,
+		MetalFiles: w.metalFiles,
 		Jobs:       w.jobs,
 	}, w.files...)
 	if err != nil {

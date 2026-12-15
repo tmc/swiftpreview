@@ -208,6 +208,67 @@ func parseDepDirectives(files []string) ([]string, error) {
 	return previewdeps.Files(files, nil, nil)
 }
 
+// parseMetalDirectives extracts `//swiftpreview:metal <path>` (or
+// `// swiftpreview:metal <path>`) directives from the given Swift files,
+// resolving relative paths against each declaring file's directory.
+func parseMetalDirectives(files []string) ([]string, error) {
+	visited := make(map[string]bool, len(files))
+	added := make(map[string]bool)
+	var metals []string
+
+	for _, f := range files {
+		abs, err := filepath.Abs(f)
+		if err != nil {
+			abs = f
+		}
+		if visited[abs] {
+			continue
+		}
+		visited[abs] = true
+
+		data, err := os.ReadFile(abs)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("parse metal directives %s: %w", f, err)
+		}
+
+		dir := filepath.Dir(abs)
+		for raw := range bytes.Lines(data) {
+			line := strings.TrimSpace(string(raw))
+			if !strings.HasPrefix(line, "//") {
+				continue
+			}
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "//"))
+			if !strings.HasPrefix(rest, "swiftpreview:") {
+				continue
+			}
+			dirBody := strings.TrimSpace(strings.TrimPrefix(rest, "swiftpreview:"))
+			key, val, ok := strings.Cut(dirBody, " ")
+			if !ok || !strings.EqualFold(strings.TrimSpace(key), "metal") {
+				continue
+			}
+			for _, tok := range strings.Fields(val) {
+				metalPath := tok
+				if !filepath.IsAbs(metalPath) {
+					metalPath = filepath.Join(dir, metalPath)
+				}
+				metalAbs, err := filepath.Abs(metalPath)
+				if err != nil {
+					metalAbs = metalPath
+				}
+				if added[metalAbs] {
+					continue
+				}
+				added[metalAbs] = true
+				metals = append(metals, metalAbs)
+			}
+		}
+	}
+	return metals, nil
+}
+
 // expandModuleDir collects all .swift files in moduleDir (excluding @main
 // entry points, build/VCS directories, and targetFiles themselves) so the
 // directory can be compiled as one Swift module while rendering targetFiles.
@@ -475,6 +536,7 @@ func compileInputHash(opts preview.CompileOptions, files []string) string {
 	}
 	hashFiles("files", files)
 	hashFiles("deps", opts.DepFiles)
+	hashFiles("metals", opts.MetalFiles)
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 

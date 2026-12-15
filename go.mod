@@ -6,7 +6,7 @@ require (
 	github.com/ebitengine/purego v0.11.3
 	github.com/modelcontextprotocol/go-sdk v1.9.0
 	github.com/tmc/axmcp v0.4.1
-	github.com/tmc/swiftui v0.1.1
+	github.com/tmc/swiftui v0.1.2-0.20261215090257-7286144408b5
 )
 
 require (

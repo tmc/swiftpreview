@@ -92,6 +92,8 @@ func runTest(args []string) error {
 	autoSPM := fs.Bool("auto-spm", true, "auto-discover SwiftPM package context")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file (repeatable)")
+	var metalFiles stringSliceFlag
+	fs.Var(&metalFiles, "metal", "Metal shader source file (.metal) (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -147,10 +149,17 @@ func runTest(args []string) error {
 				continue
 			}
 			allDeps := mergeDepFiles(depFiles, directiveDeps, nil)
+			directiveMetals, err := parseMetalDirectives(append([]string{file}, allDeps...))
+			if err != nil {
+				fail(err)
+				continue
+			}
+			allMetals := mergeDepFiles(metalFiles, directiveMetals, nil)
 
 			b, cErr := preview.CompileAndLoadWithOptions(preview.CompileOptions{
 				CacheDir:        *cacheDir,
 				DepFiles:        allDeps,
+				MetalFiles:      allMetals,
 				AutoSPM:         *autoSPM,
 				Jobs:            *jobs,
 				DisableHotPatch: true,

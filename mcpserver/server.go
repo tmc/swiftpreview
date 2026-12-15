@@ -265,6 +265,7 @@ func (st *state) pruneBundlesLocked(keepKey string) {
 }
 
 type bundleCompileOpts struct {
+	MetalFiles       []string
 	VirtualFiles     map[string]string
 	AutoSPM          bool
 	DisableHotPatch  bool
@@ -479,6 +480,10 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 	if err != nil {
 		return nil, 0, false, err
 	}
+	absMetalPaths, err := absAll(copts.MetalFiles)
+	if err != nil {
+		return nil, 0, false, err
+	}
 
 	var absVirtual map[string]string
 	if len(copts.VirtualFiles) > 0 {
@@ -502,7 +507,12 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 	sort.Strings(sortedFiles)
 	sortedDeps := append([]string(nil), absDepPaths...)
 	sort.Strings(sortedDeps)
+	sortedMetals := append([]string(nil), absMetalPaths...)
+	sort.Strings(sortedMetals)
 	key := strings.Join(sortedFiles, "\x00") + "\x01" + strings.Join(sortedDeps, "\x00")
+	if len(sortedMetals) > 0 {
+		key += "\x02" + strings.Join(sortedMetals, "\x00")
+	}
 
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "autospm=%t\x00hotpatch=%t\x00nodebug=%t\x00opt=%t\x00nowarn=%t\x00target=%s\x00whole=%t\x00stack=%d\x00",
@@ -523,6 +533,15 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 			continue
 		}
 		if err := hashFile(h, "d", p); err != nil {
+			return nil, 0, false, err
+		}
+	}
+	for _, p := range sortedMetals {
+		if v, ok := absVirtual[p]; ok {
+			_, _ = h.Write([]byte("vm\x00" + p + "\x00" + v + "\x00"))
+			continue
+		}
+		if err := hashFile(h, "m", p); err != nil {
 			return nil, 0, false, err
 		}
 	}
@@ -572,7 +591,9 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 	defer finishProgress("")
 
 	if st.opts.RenderWorkerExe != "" && !needsInProcess && len(absVirtual) == 0 {
-		wRes, wMS, unsupported, wErr := st.compileListInWorker(ctx, absPaths, absDepPaths, jobs, modName, salt, copts)
+		workerOpts := copts
+		workerOpts.MetalFiles = absMetalPaths
+		wRes, wMS, unsupported, wErr := st.compileListInWorker(ctx, absPaths, absDepPaths, jobs, modName, salt, workerOpts)
 		if wErr == nil {
 			for i := range wRes.Previews {
 				wRes.Previews[i].BundleIndex = i
@@ -606,6 +627,7 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 		ModuleName:       modName,
 		Salt:             salt,
 		DepFiles:         absDepPaths,
+		MetalFiles:       absMetalPaths,
 		VirtualFiles:     absVirtual,
 		AutoSPM:          copts.AutoSPM,
 		Jobs:             jobs,
@@ -724,6 +746,9 @@ func (st *state) compileListInWorker(parentCtx context.Context, files, depFiles 
 	}
 	for _, dep := range depFiles {
 		args = append(args, "-dep", dep)
+	}
+	for _, m := range copts.MetalFiles {
+		args = append(args, "-metal", m)
 	}
 	args = append(args, files...)
 

@@ -365,6 +365,8 @@ func runShow(args []string) error {
 	ctlSocket := fs.String("ctl-socket", "", "Unix socket path for swiftpreview ctl IPC")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
+	var metalFiles stringSliceFlag
+	fs.Var(&metalFiles, "metal", "Metal shader source file (.metal) to compile into default.metallib (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -387,7 +389,13 @@ func runShow(args []string) error {
 		return fmt.Errorf("show: %w", err)
 	}
 	allDeps := mergeDepFiles(depFiles, directiveDeps, nil)
+	directiveMetals, err := parseMetalDirectives(append(append([]string(nil), files...), allDeps...))
+	if err != nil {
+		return fmt.Errorf("show: %w", err)
+	}
+	allMetals := mergeDepFiles(metalFiles, directiveMetals, nil)
 	watchPaths := append(append([]string(nil), files...), allDeps...)
+	watchPaths = append(watchPaths, allMetals...)
 
 	var retErr error
 	ui.Main(func() {
@@ -395,6 +403,7 @@ func runShow(args []string) error {
 		applyAppAppearance(dark)
 		win := newLiveWindow(files, *cacheDir, dark, *watch)
 		win.depFiles = allDeps
+		win.metalFiles = allMetals
 		win.jobs = *jobs
 		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview ctl server: %v", err)
@@ -445,6 +454,8 @@ func runList(args []string) error {
 	hotPatch := fs.Bool("hot-patch", false, "keep live hot-patching compiler flags enabled (default off for batch/list)")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
+	var metalFiles stringSliceFlag
+	fs.Var(&metalFiles, "metal", "Metal shader source file (.metal) to compile into default.metallib (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -457,18 +468,28 @@ func runList(args []string) error {
 	if err != nil {
 		return fmt.Errorf("list: %w", err)
 	}
-	var moduleDeps []string
+	var moduleDeps, moduleMetals []string
 	if strings.TrimSpace(*moduleDir) != "" {
 		moduleDeps, err = expandModuleDir(*moduleDir, files)
 		if err != nil {
 			return fmt.Errorf("list: %w", err)
 		}
+		moduleMetals, err = preview.DiscoverMetalFiles(*moduleDir)
+		if err != nil {
+			return fmt.Errorf("list: %w", err)
+		}
 	}
 	allDeps := mergeDepFiles(depFiles, directiveDeps, moduleDeps)
+	directiveMetals, err := parseMetalDirectives(append(append([]string(nil), files...), allDeps...))
+	if err != nil {
+		return fmt.Errorf("list: %w", err)
+	}
+	allMetals := mergeDepFiles(metalFiles, directiveMetals, moduleMetals)
 
 	compileOpts := preview.CompileOptions{
 		CacheDir:         *cacheDir,
 		DepFiles:         allDeps,
+		MetalFiles:       allMetals,
 		AutoSPM:          *autoSPM,
 		Jobs:             *jobs,
 		DisableHotPatch:  !*hotPatch,
@@ -606,6 +627,8 @@ func runRender(args []string) error {
 	hotPatch := fs.Bool("hot-patch", false, "keep live hot-patching compiler flags enabled (default off for batch render)")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
+	var metalFiles stringSliceFlag
+	fs.Var(&metalFiles, "metal", "Metal shader source file (.metal) to compile into default.metallib (repeatable)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	galleryName := fs.String("gallery", "", "target named gallery or socket path when publishing with -gallery-tile")
 	galleryTile := fs.String("gallery-tile", "", "publish each rendered preview to the running gallery as a live tile (<id>-<file-stem>-<name-slug>)")
@@ -699,6 +722,9 @@ Flags:
 		for _, dep := range depFiles {
 			showArgs = append(showArgs, "-dep", dep)
 		}
+		for _, m := range metalFiles {
+			showArgs = append(showArgs, "-metal", m)
+		}
 		return runShow(append(showArgs, files...))
 	}
 
@@ -780,14 +806,26 @@ Flags:
 	if err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
-	var moduleDeps []string
+	var moduleDeps, moduleMetals []string
 	if strings.TrimSpace(*moduleDir) != "" {
 		moduleDeps, err = expandModuleDir(*moduleDir, files)
 		if err != nil {
 			return fmt.Errorf("render: %w", err)
 		}
+		moduleMetals, err = preview.DiscoverMetalFiles(*moduleDir)
+		if err != nil {
+			return fmt.Errorf("render: %w", err)
+		}
 	}
 	allDeps := mergeDepFiles(depFiles, directiveDeps, moduleDeps)
+	directiveMetals, err := parseMetalDirectives(append(append([]string(nil), files...), allDeps...))
+	if err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+	allMetals := mergeDepFiles(metalFiles, directiveMetals, moduleMetals)
+	if capMode == "" && renderer == "hosting" && len(allMetals) > 0 {
+		capMode = "window"
+	}
 
 	dir := *outDir
 	if *outFile == "" {
@@ -812,6 +850,7 @@ Flags:
 	compileOpts := preview.CompileOptions{
 		CacheDir:         *cacheDir,
 		DepFiles:         allDeps,
+		MetalFiles:       allMetals,
 		AutoSPM:          *autoSPM,
 		Jobs:             *jobs,
 		DisableHotPatch:  !*hotPatch,
@@ -1428,6 +1467,8 @@ func runCompileList(args []string) error {
 	hotPatch := fs.Bool("hot-patch", false, "keep live hot-patching compiler flags enabled")
 	var depFiles stringSliceFlag
 	fs.Var(&depFiles, "dep", "shared Swift dependency file compiled and cached separately (repeatable)")
+	var metalFiles stringSliceFlag
+	fs.Var(&metalFiles, "metal", "Metal shader source file (.metal) to compile into default.metallib (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1443,6 +1484,7 @@ func runCompileList(args []string) error {
 		Salt:             *salt,
 		Jobs:             *jobs,
 		DepFiles:         depFiles,
+		MetalFiles:       metalFiles,
 		AutoSPM:          *autoSPM,
 		DisableHotPatch:  !*hotPatch,
 		NoDebug:          *noDebug,
