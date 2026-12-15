@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/tmc/swiftpreview/internal/previewdeps"
 	"github.com/tmc/swiftui/preview"
 )
 
@@ -203,83 +204,8 @@ func galleryTileID(id, file, previewName string) string {
 	return fmt.Sprintf("%s-%s", prefix, nameSlug)
 }
 
-// parseDepDirectives extracts `//swiftpreview:dep <path>` (or
-// `// swiftpreview:dep <path>`) directives from the given Swift files,
-// resolving relative paths against each declaring file's directory.
 func parseDepDirectives(files []string) ([]string, error) {
-	targetSet := make(map[string]bool, len(files))
-	for _, f := range files {
-		if abs, err := filepath.Abs(f); err == nil {
-			targetSet[abs] = true
-		}
-	}
-
-	visited := make(map[string]bool, len(files))
-	added := make(map[string]bool)
-	var deps []string
-
-	var scan func(path string) error
-	scan = func(path string) error {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			abs = path
-		}
-		if visited[abs] {
-			return nil
-		}
-		visited[abs] = true
-
-		data, err := os.ReadFile(abs)
-		if os.IsNotExist(err) {
-			return nil // let the compiler report missing files
-		}
-		if err != nil {
-			return err
-		}
-
-		dir := filepath.Dir(abs)
-		for raw := range bytes.Lines(data) {
-			line := strings.TrimSpace(string(raw))
-			if !strings.HasPrefix(line, "//") {
-				continue
-			}
-			rest := strings.TrimSpace(strings.TrimPrefix(line, "//"))
-			if !strings.HasPrefix(rest, "swiftpreview:") {
-				continue
-			}
-			dirBody := strings.TrimSpace(strings.TrimPrefix(rest, "swiftpreview:"))
-			key, val, ok := strings.Cut(dirBody, " ")
-			if !ok || !strings.EqualFold(strings.TrimSpace(key), "dep") {
-				continue
-			}
-			for _, tok := range strings.Fields(val) {
-				depPath := tok
-				if !filepath.IsAbs(depPath) {
-					depPath = filepath.Join(dir, depPath)
-				}
-				depAbs, err := filepath.Abs(depPath)
-				if err != nil {
-					depAbs = depPath
-				}
-				if targetSet[depAbs] || added[depAbs] {
-					continue
-				}
-				added[depAbs] = true
-				deps = append(deps, depAbs)
-				if err := scan(depAbs); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-
-	for _, f := range files {
-		if err := scan(f); err != nil {
-			return nil, fmt.Errorf("parse dep directives %s: %w", f, err)
-		}
-	}
-	return deps, nil
+	return previewdeps.Files(files, nil, nil)
 }
 
 // expandModuleDir collects all .swift files in moduleDir (excluding @main

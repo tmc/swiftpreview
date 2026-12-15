@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/tmc/swiftpreview/internal/previewdeps"
 	"github.com/tmc/swiftui/preview"
 )
 
@@ -491,6 +492,12 @@ func (st *state) resolveBundleWithOptions(ctx context.Context, files, depFiles [
 		}
 	}
 
+	// Resolve shared preview helpers before hashing so editing a transitive
+	// dependency invalidates both worker and in-process bundles.
+	absDepPaths, err = previewdeps.Files(absPaths, absDepPaths, absVirtual)
+	if err != nil {
+		return nil, 0, false, err
+	}
 	sortedFiles := append([]string(nil), absPaths...)
 	sort.Strings(sortedFiles)
 	sortedDeps := append([]string(nil), absDepPaths...)
