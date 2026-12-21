@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/tmc/swiftpreview/workbench"
 	"github.com/tmc/swiftui/preview"
 )
 
@@ -792,16 +793,14 @@ func TestGalleryAsyncRefreshAndWatchStopChannels(t *testing.T) {
 	// Second Close is idempotent and must not panic or block.
 	g.Close()
 
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		watchPreviewFilesUntil(stop, []string{filepath.Join(t.TempDir(), "x.swift")}, nil, func() {})
-	}()
-	close(stop)
+	w, err := openWindow(workbench.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
 	select {
-	case <-done:
+	case <-w.Done():
 	case <-time.After(time.Second):
-		t.Fatal("watchPreviewFilesUntil did not exit after stop channel closed")
+		t.Fatal("workbench did not exit after close")
 	}
 }

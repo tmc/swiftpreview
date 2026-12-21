@@ -44,23 +44,27 @@ type ctlPreviewInfo struct {
 }
 
 type ctlResponse struct {
-	OK            bool              `json:"ok"`
-	Error         string            `json:"error,omitempty"`
-	PID           int               `json:"pid,omitempty"`
-	SelectedIndex int               `json:"selected_index"`
-	SelectedName  string            `json:"selected_name,omitempty"`
-	DarkMode      bool              `json:"dark_mode"`
-	PNGPath       string            `json:"png_path,omitempty"`
-	Files         []string          `json:"files,omitempty"`
-	Previews      []ctlPreviewInfo  `json:"previews,omitempty"`
-	TileID        string            `json:"tile_id,omitempty"`
-	TileAction    string            `json:"tile_action,omitempty"`
-	UpsertedCount int               `json:"upserted_count,omitempty"`
-	RemovedCount  int               `json:"removed_count,omitempty"`
-	RemovedIDs    []string          `json:"removed_ids,omitempty"`
-	Tiles         []GalleryTile     `json:"tiles,omitempty"`
-	Annotations   []HumanAnnotation `json:"annotations,omitempty"`
-	Cursors       []GhostCursor     `json:"cursors,omitempty"`
+	FailedRevision uint64            `json:"failed_revision,omitempty"`
+	Revision       uint64            `json:"revision,omitempty"`
+	Requested      uint64            `json:"requested,omitempty"`
+	BuildError     string            `json:"build_error,omitempty"`
+	OK             bool              `json:"ok"`
+	Error          string            `json:"error,omitempty"`
+	PID            int               `json:"pid,omitempty"`
+	SelectedIndex  int               `json:"selected_index"`
+	SelectedName   string            `json:"selected_name,omitempty"`
+	DarkMode       bool              `json:"dark_mode"`
+	PNGPath        string            `json:"png_path,omitempty"`
+	Files          []string          `json:"files,omitempty"`
+	Previews       []ctlPreviewInfo  `json:"previews,omitempty"`
+	TileID         string            `json:"tile_id,omitempty"`
+	TileAction     string            `json:"tile_action,omitempty"`
+	UpsertedCount  int               `json:"upserted_count,omitempty"`
+	RemovedCount   int               `json:"removed_count,omitempty"`
+	RemovedIDs     []string          `json:"removed_ids,omitempty"`
+	Tiles          []GalleryTile     `json:"tiles,omitempty"`
+	Annotations    []HumanAnnotation `json:"annotations,omitempty"`
+	Cursors        []GhostCursor     `json:"cursors,omitempty"`
 }
 
 type ctlTarget interface {

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/tmc/swiftpreview/internal/annotation"
+	"github.com/tmc/swiftpreview/workbench"
 )
 
 type fakeCtlTarget struct {
@@ -810,22 +811,23 @@ func TestCtlTileUpsertActionBatchPrefixAndCursorClear(t *testing.T) {
 
 func TestCtlStatusLiveWindowSnapshotAndFilters(t *testing.T) {
 	// liveWindow.ctlStatus() answers from a background goroutine without ui.Main.
-	lw := newLiveWindow([]string{"Weather.swift", "Charts.swift"}, "", true, true)
-	lw.statusMu.Lock()
-	lw.snapPreviews = []ctlPreviewInfo{
-		{Index: 0, Name: "Weather", Location: "Weather.swift:10"},
-		{Index: 1, Name: "Charts", Location: "Charts.swift:20"},
+	lw, err := openWindow(workbench.Options{Dark: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	lw.snapSelected = 1
-	lw.statusMu.Unlock()
-
+	defer lw.Close()
 	done := make(chan ctlResponse, 1)
 	go func() {
 		done <- lw.ctlStatus()
 	}()
 	st := <-done
-	if st.SelectedIndex != 1 || st.SelectedName != "Charts" || !st.DarkMode || len(st.Files) != 2 || len(st.Previews) != 2 {
+	if st.SelectedIndex != 0 || !st.DarkMode || len(st.Previews) != 0 {
 		t.Fatalf("unexpected liveWindow ctlStatus snapshot: %+v", st)
+	}
+
+	st = windowStatus(workbench.Status{Files: []string{"Weather.swift", "Charts.swift"}, Selected: 1, Dark: true, Revision: 4, Requested: 5, Entries: []workbench.Entry{{Name: "Weather", Location: "Weather.swift:10"}, {Name: "Charts", Location: "Charts.swift:20"}}})
+	if st.SelectedIndex != 1 || st.SelectedName != "Charts" || !st.DarkMode || len(st.Files) != 2 || len(st.Previews) != 2 || st.Revision != 4 || st.Requested != 5 {
+		t.Fatalf("bad populated snapshot: %+v", st)
 	}
 
 	// filterGalleryTiles table-driven check (-q, -agent, -since).

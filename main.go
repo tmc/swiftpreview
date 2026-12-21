@@ -36,6 +36,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/tmc/swiftpreview/mcpserver"
 	"github.com/tmc/swiftpreview/skills"
+	"github.com/tmc/swiftpreview/workbench"
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
@@ -302,7 +303,16 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 	ui.Main(func() {
 		preventAppNap("swiftpreview mcp live window")
 		applyAppAppearance(dark)
-		win := newLiveWindow(initialFiles, cacheDir, dark, len(initialFiles) > 0)
+		win, err := openWindow(workbench.Options{
+			Files:    initialFiles,
+			CacheDir: cacheDir,
+			Dark:     dark,
+			Watch:    len(initialFiles) > 0,
+		})
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer win.Close()
 		var ctlSrv *ctlServer
 		if s, err := startCtlServer(ctlSocket, ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview ctl server: %v", err)
@@ -310,11 +320,6 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 			ctlSrv = s
 			defer ctlSrv.Close()
 		}
-		if len(initialFiles) > 0 {
-			_ = win.reload()
-			go watchPreviewFiles(initialFiles, win.watching.Peek, win.reloadAsync)
-		}
-
 		srv := mcpserver.NewServer(mcpserver.Options{
 			CacheDir: cacheDir,
 			RenderOnMain: func(fn func()) {
@@ -353,7 +358,7 @@ func runMCPWithWindow(cacheDir, ctlSocket string, dark, axTools, xcodeSkills boo
 				Title:  "swiftpreview",
 				Width:  960,
 				Height: 640,
-				Render: func() ui.Viewable { return win.view() },
+				Render: func() ui.Viewable { return win.View() },
 			}},
 		}); err != nil {
 			log.Fatal(err)
@@ -366,6 +371,8 @@ func runShow(args []string) error {
 	cacheDir := fs.String("cache-dir", "", "compiled dylib cache directory")
 	schemeName := fs.String("scheme", "dark", "initial color scheme: dark or light")
 	index := fs.Int("index", 0, "0-based index of #Preview to select")
+	moduleDir := fs.String("module", "", "watch all Swift and Metal files in this directory")
+	liveData := fs.Bool("live-data", false, "enable Swift @Knob and @WorkbenchValue adapters")
 	watch := fs.Bool("watch", true, "watch .swift files and auto-reload on save")
 	jobs := fs.Int("jobs", 0, "max swift-frontend parallel jobs (0 = default)")
 	ctlSocket := fs.String("ctl-socket", "", "Unix socket path for swiftpreview ctl IPC")
@@ -390,46 +397,41 @@ func runShow(args []string) error {
 		return fmt.Errorf("show: invalid -scheme %q (must be dark or light)", *schemeName)
 	}
 
-	directiveDeps, err := parseDepDirectives(files)
-	if err != nil {
-		return fmt.Errorf("show: %w", err)
-	}
-	allDeps := mergeDepFiles(depFiles, directiveDeps, nil)
-	directiveMetals, err := parseMetalDirectives(append(append([]string(nil), files...), allDeps...))
-	if err != nil {
-		return fmt.Errorf("show: %w", err)
-	}
-	allMetals := mergeDepFiles(metalFiles, directiveMetals, nil)
-	watchPaths := append(append([]string(nil), files...), allDeps...)
-	watchPaths = append(watchPaths, allMetals...)
-
 	var retErr error
 	ui.Main(func() {
 		preventAppNap("swiftpreview show live window")
 		applyAppAppearance(dark)
-		win := newLiveWindow(files, *cacheDir, dark, *watch)
-		win.depFiles = allDeps
-		win.metalFiles = allMetals
-		win.jobs = *jobs
+		win, err := openWindow(workbench.Options{
+			Files:    files,
+			Deps:     depFiles,
+			Metal:    metalFiles,
+			CacheDir: *cacheDir,
+			Jobs:     *jobs,
+			Dark:     dark,
+			Watch:    *watch,
+			Index:    *index,
+			Module:   *moduleDir,
+			LiveData: *liveData,
+		})
+		if err != nil {
+			retErr = err
+			return
+		}
+		defer func() { win.Close(); <-win.Done() }()
 		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview ctl server: %v", err)
 		} else {
 			defer ctlSrv.Close()
 		}
-		fmt.Fprintln(os.Stderr, "compiling...")
-		compileStart := time.Now()
-		if err := win.reload(); err == nil {
-			n := 0
-			if b := win.bundle.Get(); b != nil {
-				n = len(b.Entries())
+		go func() {
+			for e := range win.Events() {
+				if e.Err != nil {
+					fmt.Fprintln(os.Stderr, e.Err)
+				} else if e.Revision == e.Presented {
+					fmt.Fprintf(os.Stderr, "ready in %.2fs, %d previews\n", e.Elapsed.Seconds(), len(e.Entries))
+				}
 			}
-			fmt.Fprintf(os.Stderr, "ready in %.2fs, %d previews\n", time.Since(compileStart).Seconds(), n)
-		}
-		if *index > 0 {
-			win.selected.Set(*index)
-		}
-		go watchPreviewFiles(watchPaths, win.watching.Peek, win.reloadAsync)
-
+		}()
 		retErr = ui.Run(ui.App{
 			StandardMenus: true,
 			Windows: []ui.WindowConfig{{
@@ -437,7 +439,7 @@ func runShow(args []string) error {
 				Title:  "swiftpreview",
 				Width:  960,
 				Height: 640,
-				Render: func() ui.Viewable { return win.view() },
+				Render: func() ui.Viewable { return win.View() },
 			}},
 		})
 	})
