@@ -28,6 +28,7 @@ const (
 )
 
 type ctlRequest struct {
+	PID        int              `json:"pid,omitempty"`
 	Command    string           `json:"command"`
 	Arg        string           `json:"arg,omitempty"`
 	Prefix     string           `json:"prefix,omitempty"`
@@ -45,6 +46,8 @@ type ctlPreviewInfo struct {
 
 type ctlResponse struct {
 	FailedRevision uint64            `json:"failed_revision,omitempty"`
+	Protocol       int               `json:"protocol,omitempty"`
+	Commands       []string          `json:"commands,omitempty"`
 	Revision       uint64            `json:"revision,omitempty"`
 	Requested      uint64            `json:"requested,omitempty"`
 	BuildError     string            `json:"build_error,omitempty"`
@@ -455,9 +458,25 @@ func (s *ctlServer) handleConn(c net.Conn) {
 }
 
 func (s *ctlServer) dispatch(req ctlRequest) ctlResponse {
+	if req.PID != 0 && req.PID != os.Getpid() {
+		return ctlResponse{Error: "preview process changed"}
+	}
 	cmd := strings.ToLower(strings.TrimSpace(req.Command))
 	switch cmd {
 	case "ping":
+		commands := []string{"status", "select", "scheme", "reload", "screenshot"}
+		if win, ok := s.target.(*liveWindow); ok && win.standalone {
+			commands = append(commands, "close")
+		}
+		return ctlResponse{OK: true, PID: os.Getpid(), Protocol: 1, Commands: commands}
+	case "close":
+		win, ok := s.target.(*liveWindow)
+		if !ok || !win.standalone {
+			return ctlResponse{Error: "close requires a standalone show window"}
+		}
+		if err := win.closeWindow(); err != nil {
+			return ctlResponse{Error: err.Error()}
+		}
 		return ctlResponse{OK: true, PID: os.Getpid()}
 	case "status":
 		resp := s.target.ctlStatus()

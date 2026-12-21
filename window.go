@@ -48,6 +48,7 @@ func animateWindowState(anim ui.Animation, update func()) {
 type HumanAnnotation = workbench.Annotation
 type liveWindow struct {
 	*workbench.Session
+	standalone bool
 }
 
 func openWindow(opts workbench.Options) (*liveWindow, error) {
@@ -131,4 +132,31 @@ func (w *liveWindow) ctlAnnotate(a HumanAnnotation) (ctlResponse, error) {
 func (w *liveWindow) ctlClearAnnotations() (ctlResponse, error) {
 	err := w.ClearAnnotations()
 	return w.ctlAnnotations(), err
+}
+
+func (w *liveWindow) closeWindow() error {
+	var closed bool
+	err := ui.RunOnMain(func() {
+		app := objc.ID(objc.GetClass("NSApplication")).Send(objc.RegisterName("sharedApplication"))
+		// mainWindow is nil when another application has focus.
+		windows := app.Send(objc.RegisterName("windows"))
+		title := objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("stringWithUTF8String:"), "swiftpreview")
+		count := int(windows.Send(objc.RegisterName("count")))
+		for i := 0; i < count; i++ {
+			win := windows.Send(objc.RegisterName("objectAtIndex:"), i)
+			if win.Send(objc.RegisterName("title")).Send(objc.RegisterName("isEqualToString:"), title) == 0 {
+				continue
+			}
+			win.Send(objc.RegisterName("performClose:"), 0)
+			closed = true
+			return
+		}
+	})
+	if err != nil {
+		return err
+	}
+	if !closed {
+		return fmt.Errorf("no main window")
+	}
+	return nil
 }

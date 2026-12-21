@@ -417,6 +417,7 @@ func runShow(args []string) error {
 			retErr = err
 			return
 		}
+		win.standalone = true
 		defer func() { win.Close(); <-win.Done() }()
 		if ctlSrv, err := startCtlServer(*ctlSocket, *ctlSocket == "", win); err != nil {
 			log.Printf("swiftpreview ctl server: %v", err)
@@ -1590,7 +1591,7 @@ func runCtl(args []string) error {
 			targetSock = defaultGallerySocket()
 		}
 		resp, err = ctlPing(targetSock, *timeout)
-	case "status", "reload":
+	case "status", "reload", "close":
 		if arg != "" {
 			return emitCtlError(fmt.Errorf("ctl %s: unexpected argument %q", cmd, arg))
 		}
