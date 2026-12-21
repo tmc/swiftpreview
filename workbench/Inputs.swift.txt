@@ -1,0 +1,63 @@
+import SwiftUI
+import Combine
+
+// Generic so each loaded image can own its metadata without registering a
+// duplicate Objective-C class. Watch the directory because writes are atomic.
+private final class WorkbenchInputs<Value: Decodable>: ObservableObject {
+    @Published var value: Value
+    private var source: DispatchSourceFileSystemObject?
+    private let url = URL(fileURLWithPath: #"__INPUT__"#)
+    private let key: String
+
+    init(_ key: String, _ fallback: Value) {
+        self.key = key
+        self.value = fallback
+        let fd = open(url.deletingLastPathComponent().path, O_EVTONLY)
+        if fd >= 0 {
+            let changes = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd, eventMask: .write, queue: .main)
+            changes.setEventHandler { [weak self] in self?.refresh() }
+            changes.setCancelHandler { close(fd) }
+            source = changes
+            changes.resume()
+        }
+        refresh()
+    }
+
+    deinit { source?.cancel() }
+
+    private func refresh() {
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let next = root["values"] as? [String: Any], let item = next[key],
+              let raw = try? JSONSerialization.data(withJSONObject: item, options: .fragmentsAllowed),
+              let decoded = try? JSONDecoder().decode(Value.self, from: raw) else { return }
+        value = decoded
+    }
+}
+
+@propertyWrapper
+struct WorkbenchValue<Value: Decodable>: DynamicProperty {
+    @StateObject private var model: WorkbenchInputs<Value>
+
+    init(wrappedValue: Value, _ key: String) {
+        _model = StateObject(wrappedValue: WorkbenchInputs(key, wrappedValue))
+    }
+
+    var wrappedValue: Value { model.value }
+}
+
+// The inspector recognizes literal Double and Bool defaults.
+@propertyWrapper
+struct Knob<Value: Decodable>: DynamicProperty {
+    @StateObject private var model: WorkbenchInputs<Value>
+    var wrappedValue: Value { model.value }
+
+    init(wrappedValue: Value, _ label: String, range: ClosedRange<Double>) where Value == Double {
+        _model = StateObject(wrappedValue: WorkbenchInputs(label, wrappedValue))
+    }
+
+    init(wrappedValue: Value, _ label: String) where Value == Bool {
+        _model = StateObject(wrappedValue: WorkbenchInputs(label, wrappedValue))
+    }
+}
