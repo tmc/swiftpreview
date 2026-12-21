@@ -237,3 +237,22 @@ func TestNormalizeSelectionAndHitTest(t *testing.T) {
 		t.Fatalf("hitTest = %+v, want Submit", hit)
 	}
 }
+
+func TestFailedClear(t *testing.T) {
+	dir := t.TempDir()
+	store := New("")
+	crop := filepath.Join(dir, "crop.png")
+	if err := os.WriteFile(crop, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Add(Annotation{CropPNGPath: crop}); err != nil {
+		t.Fatal(err)
+	}
+	store.Path = dir
+	if err := store.Clear(); err == nil {
+		t.Fatal("cleared to directory")
+	}
+	if _, err := os.Stat(crop); err != nil || len(store.List()) != 1 {
+		t.Fatal("lost annotation or crop")
+	}
+}

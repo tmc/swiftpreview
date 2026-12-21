@@ -59,15 +59,20 @@ func (s *Store) Add(ann Annotation) (Annotation, error) {
 	if ann.ID == "" {
 		ann.ID = fmt.Sprintf("ann-%d-%d", ann.CreatedAt.UnixMilli(), s.seq)
 	}
-	if ann.HitNode != nil {
-		cp := *ann.HitNode
-		ann.HitNode = &cp
-	}
-	s.items = append(s.items, ann)
-	if err := writeAnnotationsAtomic(s.Path, s.items); err != nil {
+	items := append(s.items, clone(ann))
+	if err := writeAnnotationsAtomic(s.Path, items); err != nil {
 		return ann, err
 	}
+	s.items = items
 	return ann, nil
+}
+
+func clone(ann Annotation) Annotation {
+	if ann.HitNode != nil {
+		node := *ann.HitNode
+		ann.HitNode = &node
+	}
+	return ann
 }
 
 // List returns a copy of all stored annotations in chronological order.
@@ -77,11 +82,7 @@ func (s *Store) List() []Annotation {
 
 	out := make([]Annotation, len(s.items))
 	for i, item := range s.items {
-		if item.HitNode != nil {
-			cp := *item.HitNode
-			item.HitNode = &cp
-		}
-		out[i] = item
+		out[i] = clone(item)
 	}
 	return out
 }
@@ -94,12 +95,7 @@ func (s *Store) Latest() (Annotation, bool) {
 	if len(s.items) == 0 {
 		return Annotation{}, false
 	}
-	item := s.items[len(s.items)-1]
-	if item.HitNode != nil {
-		cp := *item.HitNode
-		item.HitNode = &cp
-	}
-	return item, true
+	return clone(s.items[len(s.items)-1]), true
 }
 
 // Clear removes all stored annotations, deletes any generated crop PNG files
@@ -108,18 +104,16 @@ func (s *Store) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var crops []string
+	if err := writeAnnotationsAtomic(s.Path, []Annotation{}); err != nil {
+		return err
+	}
 	for _, item := range s.items {
 		if item.CropPNGPath != "" {
-			crops = append(crops, item.CropPNGPath)
+			_ = os.Remove(item.CropPNGPath)
 		}
 	}
 	s.items = nil
-	err := writeAnnotationsAtomic(s.Path, []Annotation{})
-	for _, p := range crops {
-		_ = os.Remove(p)
-	}
-	return err
+	return nil
 }
 
 func writeAnnotationsAtomic(path string, items []Annotation) error {
