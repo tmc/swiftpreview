@@ -83,8 +83,42 @@ Only load trusted code. Hot patches invalidate graphs process-wide. Metal sets
 `SWIFTPREVIEW_METALLIB` process-wide even with separate module names and shader
 artifacts. Isolate conflicting shaders in separate processes. A render worker
 limits the effects of a crash but has the caller's filesystem permissions.
-Embedded annotations stay in memory unless `AnnotationsPath` is set. The CLI
-uses its existing annotation file for MCP.
+
+## Collect feedback
+
+In `Session.View()`, choose **Annotate**, click or drag over the preview,
+enter a note and choose **Save Feedback**. Embedded sessions keep notes in
+memory by default. Enable either option below or combine them.
+
+```go
+// Coalesce wakeups. The consumer reads the complete snapshot on each wakeup.
+changed := make(chan struct{}, 1)
+s, err := workbench.Open(ctx, workbench.Options{
+    Files: []string{"Card.swift"},
+    AnnotationsPath: reviewPath,
+    OnFeedback: func(a workbench.Annotation) {
+        select {
+        case changed <- struct{}{}:
+        default:
+        }
+    },
+})
+```
+
+`OnFeedback` receives the saved note on the UI thread. Queue slow work
+elsewhere. A consumer can read `s.Annotations()` and deduplicate by ID.
+The note includes the preview name, accepted revision, scheme and rectangle
+in points. A crop and accessibility node are best effort. Copy any crop you
+need before clearing notes or closing the session. Programmatic `Annotate`
+and `ClearAnnotations` update the snapshot without calling the callback.
+
+`AnnotationsPath` is an atomically replaced JSON array, with one writer per
+path. The first save replaces previous session data. Use a fresh, private
+path for each review. Give `mcpserver.Options.AnnotationsPath` the same path,
+or set `SWIFTPREVIEW_ANNOTATIONS` for the standalone CLI and MCP server.
+Agents can subscribe to `preview://live/human-selection` and reread it on
+change. This exposes notes and local file paths to connected readers.
+SwiftPreview does not start an agent or send a network request on save.
 
 ## Keep the experiment in the host
 

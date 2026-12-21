@@ -23,7 +23,12 @@ type Options struct {
 	Module, CacheDir   string
 	Watch, Dark        bool
 	Index, Jobs        int
-	AnnotationsPath    string
+	// AnnotationsPath mirrors this session's notes to a JSON file.
+	// Leave empty to keep notes in memory. Use one writer per path.
+	AnnotationsPath string
+	// OnFeedback runs on the UI thread after the user saves an annotation.
+	// Queue slow work elsewhere. Annotate and ClearAnnotations do not call it.
+	OnFeedback func(Annotation)
 	// Dispatch runs a callback synchronously on the host UI thread.
 	// The default is ui.RunOnMain. Do not wait for Done on that thread.
 	Dispatch func(func()) error

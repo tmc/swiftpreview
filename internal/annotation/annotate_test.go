@@ -238,6 +238,14 @@ func TestNormalizeSelectionAndHitTest(t *testing.T) {
 	}
 }
 
+func TestDefaultPathOverride(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "review.json")
+	t.Setenv("SWIFTPREVIEW_ANNOTATIONS", path)
+	if DefaultPath() != path {
+		t.Fatal(DefaultPath())
+	}
+}
+
 func TestFailedClear(t *testing.T) {
 	dir := t.TempDir()
 	store := New("")

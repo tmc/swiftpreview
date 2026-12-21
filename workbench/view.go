@@ -37,7 +37,14 @@ func (w *Session) submitAnnotation() {
 		return
 	}
 
+	st := w.Status()
+	schemeName := "light"
+	if st.Dark {
+		schemeName = "dark"
+	}
 	ann := annotation.Annotation{
+		Revision:    st.Revision,
+		Scheme:      schemeName,
 		PreviewName: "swiftpreview",
 		Rect:        rect,
 		Note:        note,
@@ -58,7 +65,7 @@ func (w *Session) submitAnnotation() {
 					ann.File = file
 				}
 			}
-			dark := w.darkMode.Peek()
+			dark := st.Dark
 			scheme := ui.ColorSchemeLight
 			if dark {
 				scheme = ui.ColorSchemeDark
@@ -85,7 +92,8 @@ func (w *Session) submitAnnotation() {
 		}
 	}
 
-	if _, err := w.annotations.Add(ann); err != nil {
+	saved, err := w.annotations.Add(ann)
+	if err != nil {
 		if ann.CropPNGPath != "" {
 			_ = os.Remove(ann.CropPNGPath)
 		}
@@ -95,6 +103,9 @@ func (w *Session) submitAnnotation() {
 	w.annotateNote.Set("")
 	w.justUpdated.Set(true)
 	w.status.Set("Annotation saved")
+	if notify := w.opts.OnFeedback; notify != nil {
+		notify(saved)
+	}
 }
 
 func (w *Session) clearAnnotationSelection() {

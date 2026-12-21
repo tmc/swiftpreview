@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,8 @@ type Annotation struct {
 	ID          string                `json:"id"`
 	CreatedAt   time.Time             `json:"created_at"`
 	PreviewName string                `json:"preview_name"`
+	Revision    uint64                `json:"revision,omitempty"`
+	Scheme      string                `json:"scheme,omitempty"`
 	TileID      string                `json:"tile_id,omitempty"`
 	File        string                `json:"file,omitempty"`
 	Rect        [4]float64            `json:"rect"` // top-left x, y, w, h in preview points
@@ -32,6 +35,9 @@ type Annotation struct {
 }
 
 func DefaultPath() string {
+	if path := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_ANNOTATIONS")); path != "" {
+		return path
+	}
 	return filepath.Join(os.TempDir(), "swiftpreview-annotations.json")
 }
 
@@ -478,7 +484,7 @@ func Bar(active, dark bool, rect [4]float64, note *ui.State[string], onSend, onC
 		BackgroundRoundedRect(ui.ColorBlue.Opacity(0.12), 6)
 
 	input := ui.TextFieldCallbacks(
-		"Add note for agent (e.g. 'tighten legend padding')...",
+		"Add a note (e.g. 'tighten legend padding')...",
 		note.Binding(),
 		nil,
 		onSend,
@@ -487,7 +493,7 @@ func Bar(active, dark bool, rect [4]float64, note *ui.State[string], onSend, onC
 	return ui.HStack(
 		coordPill,
 		input,
-		ui.Button("Send to Agent", onSend).
+		ui.Button("Save Feedback", onSend).
 			ButtonStyle(ui.ButtonStyleBorderedProminent),
 		ui.Button("Clear", onClear).
 			ButtonStyle(ui.ButtonStyleBordered),

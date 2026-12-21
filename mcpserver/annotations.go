@@ -7,12 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	ui "github.com/tmc/swiftui"
+	"github.com/tmc/swiftpreview/internal/annotation"
 )
 
 const humanSelectionResourceURI = "preview://live/human-selection"
@@ -20,17 +19,7 @@ const humanSelectionResourceURI = "preview://live/human-selection"
 // HumanAnnotation mirrors the on-disk annotation written by swiftpreview's
 // live window and multi-agent gallery when a human clicks or marquee-selects
 // a region and leaves a note.
-type HumanAnnotation struct {
-	ID          string                `json:"id"`
-	CreatedAt   time.Time             `json:"created_at"`
-	PreviewName string                `json:"preview_name"`
-	TileID      string                `json:"tile_id,omitempty"`
-	File        string                `json:"file,omitempty"`
-	Rect        [4]float64            `json:"rect"`
-	Note        string                `json:"note"`
-	CropPNGPath string                `json:"crop_png_path,omitempty"`
-	HitNode     *ui.AccessibilityNode `json:"hit_node,omitempty"`
-}
+type HumanAnnotation annotation.Annotation
 
 // HumanSelectionPayload is returned by the preview://live/human-selection
 // MCP resource.
@@ -45,10 +34,7 @@ func (st *state) annotationsPath() string {
 	if p := strings.TrimSpace(st.opts.AnnotationsPath); p != "" {
 		return p
 	}
-	if p := strings.TrimSpace(os.Getenv("SWIFTPREVIEW_ANNOTATIONS")); p != "" {
-		return p
-	}
-	return filepath.Join(os.TempDir(), "swiftpreview-annotations.json")
+	return annotation.DefaultPath()
 }
 
 func readAnnotationsFile(path string) ([]HumanAnnotation, error) {
