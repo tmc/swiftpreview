@@ -177,6 +177,10 @@ func main() {
 		if err := runGallery(args); err != nil {
 			log.Fatal(err)
 		}
+	case "replay":
+		if err := runReplay(args); err != nil {
+			log.Fatal(err)
+		}
 	case "render":
 		if err := runRender(args); err != nil {
 			log.Fatal(err)
@@ -235,6 +239,7 @@ func usage() {
   swiftpreview show [-watch=true] [-scheme dark] [-index 0] [-dep file.swift] [-jobs N] [-ctl-socket path] <file.swift ...>
   swiftpreview gallery [-name NAME] [-state dir] [-list] [-ensure] [-scheme dark] [-ctl-socket path]
   swiftpreview render [-window] [-out dir] [-out-file path.png] [-index N] [-name title] [-include-deps] [-module dir] [-width W] [-height H] [-fit] [-scale 2] [-scheme auto|dark|light] [-renderer hosting] [-capture-mode hosting|layer|window] [-window-chrome] [-transparent] [-settle dur] [-disable-animations] [-inactive-window] [-color-space p3] [-at dur] [-frames csv] [-timeout dur] [-lint] [-inline] [-dep file.swift] [-gallery NAME] [-gallery-tile id] [-fail-on-publish] [-json] <file.swift ...>
+  swiftpreview replay -out dir [-root project] record.json ...
   swiftpreview test [-json] [-junit path] [-golden-dir dir] [-update] [-dep file.swift] [-jobs N] [path ...]
   swiftpreview list [-json] [-include-deps] [-module dir] [-dep file.swift] [-jobs N] <file.swift ...>
   swiftpreview ctl [-socket path] [-gallery NAME] [-timeout dur] <ping|status|select|scheme|reload|screenshot|tiles|tile-upsert|tile-upsert-batch|tile-upsert-dir|tile-remove|cursor|cursors|annotations|annotate|clear-annotations> [args]

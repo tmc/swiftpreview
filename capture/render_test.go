@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -48,5 +49,31 @@ func TestPartial(t *testing.T) {
 	r, err := Render(t.Context(), "A.swift", Options{Binary: bin, Names: []string{"A", "B"}})
 	if err == nil || len(r.Previews) != 2 || len(r.Previews[0].PNG) == 0 || r.Previews[1].Failure != "crash" {
 		t.Fatal(r, err)
+	}
+}
+func TestRecipe(t *testing.T) {
+	dir := t.TempDir()
+	for p, v := range map[string]string{"A.swift": "// swiftpreview:dep B.swift", "B.swift": "unchanged"} {
+		if err := os.WriteFile(filepath.Join(dir, p), []byte(v), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := NewRecipe(dir, "A.swift", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "record.json")
+	if err := r.WriteRecord(t.Context(), path, Result{Stderr: "SECRET", Previews: []Preview{{PNGPath: filepath.Join(dir, "out.png")}}}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil || strings.Contains(string(b), dir) || strings.Contains(string(b), "SECRET") {
+		t.Fatal(err, string(b))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "B.swift"), []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.Replay(t.Context(), dir, "", ""); err == nil || !strings.Contains(err.Error(), "input changed") {
+		t.Fatal(err)
 	}
 }
