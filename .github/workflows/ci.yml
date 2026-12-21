@@ -7,8 +7,8 @@ on:
 
 jobs:
   test:
-    # Apple Silicon macOS runner (darwin/arm64; compatible with macos-15 / macos-26).
-    runs-on: macos-15
+    # SwiftUI v0.1.2 uses swift-frontend flags from Swift 6.2.
+    runs-on: macos-26
     env:
       GOWORK: "off"
       CGO_ENABLED: "0"
@@ -19,11 +19,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Swift toolchain
+        run: swiftc --version
+
       - name: Vet
         run: go vet -mod=readonly ./...
 
       - name: Test
-        run: go test -mod=readonly -count=1 . ./skills/... ./internal/... ./previewtest/...
+        run: go test -mod=readonly -count=1 . ./skills/... ./internal/... ./previewtest/... ./capture ./control ./workbench ./examples/devloop
 
       - name: Test MCP worker lifecycle
         run: go test -mod=readonly -count=1 -run '^Test(PersistentWorker|ServerCloseShutsDownPersistentWorker)' ./mcpserver
