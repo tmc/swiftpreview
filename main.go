@@ -97,6 +97,7 @@ type cliRenderedPreview struct {
 }
 
 type cliRenderOutput struct {
+	Protocol   int                  `json:"protocol"`
 	CompileMS  int64                `json:"compile_ms"`
 	Cached     bool                 `json:"cached"`
 	OK         int                  `json:"ok"`
@@ -1212,6 +1213,7 @@ Flags:
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(cliRenderOutput{
+			Protocol:   1,
 			CompileMS:  compileMS,
 			Cached:     cached,
 			OK:         okCount,
