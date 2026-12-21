@@ -22,6 +22,26 @@ loads and hosts them from Go.
 go install github.com/tmc/swiftpreview@latest
 ```
 
+## Embed the development UI
+
+On an Apple silicon Mac, call `workbench.Run("Card.swift")` from a Go
+command's main goroutine to open a live window. In an existing application,
+open a session once and return `s.View()` or `s.Canvas()` from the host's
+render function. The [library guide](workbench/README.md) covers lifecycle,
+data injection, capture and replay.
+
+Try the [self-contained examples](examples/devloop) from this checkout.
+
+```sh
+cd examples/devloop
+go run .         # pause and compare two routes at 500 ms
+go run . -menu   # change a synthetic job queue in a popover
+```
+
+For isolated visual tests, use [capture.Render](capture/render.go) or the
+[previewtest](previewtest) test helpers. Use [control.Connect](control/control.go)
+to drive a running `swiftpreview show` process over its Unix socket.
+
 ## CLI Usage
 
 ```sh
@@ -34,6 +54,9 @@ swiftpreview mcp -window Card.swift
 
 # Open the live interactive macOS preview window directly (auto-reloads on save, preserves @State)
 swiftpreview show Card.swift
+
+# Opt into live parameters and data for a Swift fixture
+swiftpreview show -live-data examples/devloop/Live.swift
 
 # Open the live multi-agent swarm gallery (Live SwiftUI / Snapshot toggle, ghost cursors, Agents & Annotations sidebar)
 swiftpreview gallery
