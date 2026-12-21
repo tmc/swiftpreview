@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/tmc/swiftpreview/internal/annotation"
+
 	"github.com/ebitengine/purego/objc"
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
@@ -42,6 +44,8 @@ func applyAppAppearance(dark bool) {
 	}
 }
 
+type HumanAnnotation = annotation.Annotation
+
 type liveWindow struct {
 	files         []string
 	depFiles      []string
@@ -70,7 +74,7 @@ type liveWindow struct {
 	justUpdated  *ui.State[bool]
 	status       *ui.State[string]
 	loadError    *ui.State[string]
-	annotations  *annotationStore
+	annotations  *annotation.Store
 	annotateMode *ui.State[bool]
 	selRect      *ui.State[[4]float64]
 	annotateNote *ui.State[string]
@@ -94,7 +98,7 @@ func newLiveWindow(files []string, cacheDir string, dark, watch bool) *liveWindo
 		justUpdated:  ui.NewState(false),
 		status:       ui.NewState(initialStatus),
 		loadError:    ui.NewState(""),
-		annotations:  newAnnotationStore(""),
+		annotations:  annotation.New(annotation.DefaultPath()),
 		annotateMode: ui.NewState(false),
 		selRect:      ui.NewState([4]float64{}),
 		annotateNote: ui.NewState(""),
@@ -361,8 +365,8 @@ func (w *liveWindow) submitAnnotation() {
 				IncludeAccessibilityTree: true,
 			}); err == nil {
 				defer os.Remove(snapPath)
-				ann.HitNode = hitTestAccessibilityNodes(res.AccessibilityNodes, rect)
-				if err := cropAnnotationPNG(snapPath, rect, 2.0, cropPath); err == nil {
+				ann.HitNode = annotation.HitTest(res.AccessibilityNodes, rect)
+				if err := annotation.Crop(snapPath, rect, 2.0, cropPath); err == nil {
 					ann.CropPNGPath = cropPath
 				}
 			}
@@ -807,10 +811,10 @@ func (w *liveWindow) view() ui.View {
 		Padding(12).
 		Opacity(pillOpacity)
 
-	annotationOverlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
+	annotationOverlay := annotation.Overlay(annotateOn, rect, func(r [4]float64) {
 		w.selRect.Set(r)
 	})
-	annotationBar := buildAnnotationBar(
+	annotationBar := annotation.Bar(
 		annotateOn,
 		dark,
 		rect,

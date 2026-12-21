@@ -1,6 +1,6 @@
 //go:build darwin && arm64
 
-package main
+package annotation
 
 import (
 	"image"
@@ -16,13 +16,13 @@ import (
 
 func TestAnnotationStorePersistence(t *testing.T) {
 	persistPath := filepath.Join(t.TempDir(), "swiftpreview-annotations.json")
-	store := newAnnotationStore(persistPath)
+	store := New(persistPath)
 
 	if _, ok := store.Latest(); ok {
 		t.Fatal("expected empty store to have no Latest")
 	}
 
-	first, err := store.Add(HumanAnnotation{
+	first, err := store.Add(Annotation{
 		PreviewName: "Weather Chart",
 		TileID:      "agent-weather",
 		File:        "Weather.swift",
@@ -44,7 +44,7 @@ func TestAnnotationStorePersistence(t *testing.T) {
 		t.Fatalf("expected generated ID and CreatedAt, got %+v", first)
 	}
 
-	second, err := store.Add(HumanAnnotation{
+	second, err := store.Add(Annotation{
 		PreviewName: "Stocks Card",
 		Rect:        [4]float64{10, 10, 48, 48},
 		Note:        "align sparkline",
@@ -63,9 +63,9 @@ func TestAnnotationStorePersistence(t *testing.T) {
 	}
 
 	// Verify atomic file persistence is readable by external processes.
-	onDisk, err := readAnnotationsFile(persistPath)
+	onDisk, err := Read(persistPath)
 	if err != nil {
-		t.Fatalf("readAnnotationsFile: %v", err)
+		t.Fatalf("Read: %v", err)
 	}
 	if len(onDisk) != 2 || onDisk[0].Note != "tighten legend padding" || onDisk[1].Note != "align sparkline" {
 		t.Fatalf("unexpected persisted annotations: %+v", onDisk)
@@ -81,9 +81,9 @@ func TestAnnotationStorePersistence(t *testing.T) {
 	if got := store.List(); len(got) != 0 {
 		t.Fatalf("expected empty List after Clear, got %d", len(got))
 	}
-	onDisk, err = readAnnotationsFile(persistPath)
+	onDisk, err = Read(persistPath)
 	if err != nil {
-		t.Fatalf("readAnnotationsFile after Clear: %v", err)
+		t.Fatalf("Read after Clear: %v", err)
 	}
 	if len(onDisk) != 0 {
 		t.Fatalf("expected empty persisted file after Clear, got %d", len(onDisk))
@@ -92,14 +92,14 @@ func TestAnnotationStorePersistence(t *testing.T) {
 
 func TestAnnotationStoreConcurrent(t *testing.T) {
 	persistPath := filepath.Join(t.TempDir(), "concurrent.json")
-	store := newAnnotationStore(persistPath)
+	store := New(persistPath)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			if _, err := store.Add(HumanAnnotation{
+			if _, err := store.Add(Annotation{
 				PreviewName: "Concurrent",
 				Note:        "note",
 				Rect:        [4]float64{float64(idx), 0, 20, 20},
@@ -145,8 +145,8 @@ func TestCropAnnotationPNG(t *testing.T) {
 	_ = f.Close()
 
 	// Rect in points at 2x scale: (20, 15, 20x10) -> pixels (40, 30, 40x20).
-	if err := cropAnnotationPNG(srcPath, [4]float64{20, 15, 20, 10}, 2.0, outPath); err != nil {
-		t.Fatalf("cropAnnotationPNG: %v", err)
+	if err := Crop(srcPath, [4]float64{20, 15, 20, 10}, 2.0, outPath); err != nil {
+		t.Fatalf("Crop: %v", err)
 	}
 
 	cf, err := os.Open(outPath)
@@ -187,7 +187,7 @@ func TestCropAnnotationPNG(t *testing.T) {
 func TestAnnotationStoreClearDeletesCropPNGs(t *testing.T) {
 	dir := t.TempDir()
 	persistPath := filepath.Join(dir, "annotations.json")
-	store := newAnnotationStore(persistPath)
+	store := New(persistPath)
 
 	crop1 := filepath.Join(dir, "crop-1.png")
 	crop2 := filepath.Join(dir, "crop-2.png")
@@ -198,10 +198,10 @@ func TestAnnotationStoreClearDeletesCropPNGs(t *testing.T) {
 		t.Fatalf("write crop2: %v", err)
 	}
 
-	if _, err := store.Add(HumanAnnotation{PreviewName: "A", Note: "n1", CropPNGPath: crop1}); err != nil {
+	if _, err := store.Add(Annotation{PreviewName: "A", Note: "n1", CropPNGPath: crop1}); err != nil {
 		t.Fatalf("Add 1: %v", err)
 	}
-	if _, err := store.Add(HumanAnnotation{PreviewName: "B", Note: "n2", CropPNGPath: crop2}); err != nil {
+	if _, err := store.Add(Annotation{PreviewName: "B", Note: "n2", CropPNGPath: crop2}); err != nil {
 		t.Fatalf("Add 2: %v", err)
 	}
 
@@ -232,7 +232,7 @@ func TestNormalizeSelectionAndHitTest(t *testing.T) {
 		{Role: "AXGroup", Label: "Root", X: 0, Y: 0, Width: 400, Height: 300},
 		{Role: "AXButton", Label: "Submit", X: 120, Y: 70, Width: 60, Height: 30},
 	}
-	hit := hitTestAccessibilityNodes(nodes, r2)
+	hit := HitTest(nodes, r2)
 	if hit == nil || hit.Label != "Submit" {
 		t.Fatalf("hitTest = %+v, want Submit", hit)
 	}

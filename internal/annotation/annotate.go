@@ -1,6 +1,6 @@
 //go:build darwin && arm64
 
-package main
+package annotation
 
 import (
 	"encoding/json"
@@ -17,9 +17,9 @@ import (
 	ui "github.com/tmc/swiftui"
 )
 
-// HumanAnnotation records a human click or marquee selection and note on a
+// Annotation records a human click or marquee selection and note on a
 // rendered preview or gallery tile for consumption by agents.
-type HumanAnnotation struct {
+type Annotation struct {
 	ID          string                `json:"id"`
 	CreatedAt   time.Time             `json:"created_at"`
 	PreviewName string                `json:"preview_name"`
@@ -31,31 +31,24 @@ type HumanAnnotation struct {
 	HitNode     *ui.AccessibilityNode `json:"hit_node,omitempty"`
 }
 
-func defaultAnnotationsPath() string {
+func DefaultPath() string {
 	return filepath.Join(os.TempDir(), "swiftpreview-annotations.json")
 }
 
-// annotationStore holds human annotations in memory and mirrors them
+// Store holds human annotations in memory and mirrors them
 // atomically to disk so external MCP servers can read them without a socket.
-type annotationStore struct {
-	mu          sync.Mutex
-	items       []HumanAnnotation
-	persistPath string
-	seq         uint64
+type Store struct {
+	mu    sync.Mutex
+	items []Annotation
+	Path  string
+	seq   uint64
 }
 
-func newAnnotationStore(persistPath string) *annotationStore {
-	if persistPath == "" {
-		persistPath = defaultAnnotationsPath()
-	}
-	return &annotationStore{
-		persistPath: persistPath,
-	}
-}
+func New(path string) *Store { return &Store{Path: path} }
 
 // Add appends ann to the store, assigning an ID and CreatedAt timestamp if
 // unset, and persists the updated list atomically.
-func (s *annotationStore) Add(ann HumanAnnotation) (HumanAnnotation, error) {
+func (s *Store) Add(ann Annotation) (Annotation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -71,18 +64,18 @@ func (s *annotationStore) Add(ann HumanAnnotation) (HumanAnnotation, error) {
 		ann.HitNode = &cp
 	}
 	s.items = append(s.items, ann)
-	if err := writeAnnotationsAtomic(s.persistPath, s.items); err != nil {
+	if err := writeAnnotationsAtomic(s.Path, s.items); err != nil {
 		return ann, err
 	}
 	return ann, nil
 }
 
 // List returns a copy of all stored annotations in chronological order.
-func (s *annotationStore) List() []HumanAnnotation {
+func (s *Store) List() []Annotation {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	out := make([]HumanAnnotation, len(s.items))
+	out := make([]Annotation, len(s.items))
 	for i, item := range s.items {
 		if item.HitNode != nil {
 			cp := *item.HitNode
@@ -94,12 +87,12 @@ func (s *annotationStore) List() []HumanAnnotation {
 }
 
 // Latest returns the most recently added annotation, if any.
-func (s *annotationStore) Latest() (HumanAnnotation, bool) {
+func (s *Store) Latest() (Annotation, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if len(s.items) == 0 {
-		return HumanAnnotation{}, false
+		return Annotation{}, false
 	}
 	item := s.items[len(s.items)-1]
 	if item.HitNode != nil {
@@ -111,7 +104,7 @@ func (s *annotationStore) Latest() (HumanAnnotation, bool) {
 
 // Clear removes all stored annotations, deletes any generated crop PNG files
 // they referenced, and persists an empty JSON array.
-func (s *annotationStore) Clear() error {
+func (s *Store) Clear() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -122,19 +115,19 @@ func (s *annotationStore) Clear() error {
 		}
 	}
 	s.items = nil
-	err := writeAnnotationsAtomic(s.persistPath, []HumanAnnotation{})
+	err := writeAnnotationsAtomic(s.Path, []Annotation{})
 	for _, p := range crops {
 		_ = os.Remove(p)
 	}
 	return err
 }
 
-func writeAnnotationsAtomic(path string, items []HumanAnnotation) error {
+func writeAnnotationsAtomic(path string, items []Annotation) error {
 	if path == "" {
 		return nil
 	}
 	if items == nil {
-		items = []HumanAnnotation{}
+		items = []Annotation{}
 	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -176,9 +169,9 @@ func writeAnnotationsAtomic(path string, items []HumanAnnotation) error {
 	return nil
 }
 
-func readAnnotationsFile(path string) ([]HumanAnnotation, error) {
+func Read(path string) ([]Annotation, error) {
 	if path == "" {
-		path = defaultAnnotationsPath()
+		path = DefaultPath()
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -187,7 +180,7 @@ func readAnnotationsFile(path string) ([]HumanAnnotation, error) {
 		}
 		return nil, fmt.Errorf("annotations: read %s: %w", path, err)
 	}
-	var items []HumanAnnotation
+	var items []Annotation
 	if err := json.Unmarshal(data, &items); err != nil {
 		return nil, fmt.Errorf("annotations: decode %s: %w", path, err)
 	}
@@ -217,9 +210,9 @@ func normalizeSelectionRect(start, end ui.Point) [4]float64 {
 	return [4]float64{x, y, w, h}
 }
 
-// hitTestAccessibilityNodes returns a copy of the smallest accessibility node
+// HitTest returns a copy of the smallest accessibility node
 // containing the center of rect (or intersecting rect if none contains the center).
-func hitTestAccessibilityNodes(nodes []ui.AccessibilityNode, rect [4]float64) *ui.AccessibilityNode {
+func HitTest(nodes []ui.AccessibilityNode, rect [4]float64) *ui.AccessibilityNode {
 	if len(nodes) == 0 {
 		return nil
 	}
@@ -267,10 +260,10 @@ func hitTestAccessibilityNodes(nodes []ui.AccessibilityNode, rect [4]float64) *u
 	return nil
 }
 
-// cropAnnotationPNG crops srcPNG around rect (in top-left preview points scaled
+// Crop crops srcPNG around rect (in top-left preview points scaled
 // by scale), zooms the crop 2x with crisp nearest-neighbor scaling, draws a red
 // highlight border around the selected region and outer frame, and writes outPath.
-func cropAnnotationPNG(srcPNG string, rect [4]float64, scale float64, outPath string) error {
+func Crop(srcPNG string, rect [4]float64, scale float64, outPath string) error {
 	if srcPNG == "" {
 		return fmt.Errorf("crop annotation: empty source PNG path")
 	}
@@ -416,10 +409,10 @@ func formatRectLabel(rect [4]float64) string {
 	return fmt.Sprintf("(%.0f, %.0f · %.0f×%.0f)", rect[0], rect[1], rect[2], rect[3])
 }
 
-// buildAnnotationOverlay constructs the interactive marquee-drag overlay for a
+// Overlay constructs the interactive marquee-drag overlay for a
 // preview canvas. When active is false, it is invisible and passes hit-testing
 // through so live preview controls remain interactive and @State stays intact.
-func buildAnnotationOverlay(active bool, rect [4]float64, onUpdate func([4]float64)) ui.View {
+func Overlay(active bool, rect [4]float64, onUpdate func([4]float64)) ui.View {
 	drag := ui.NewDragGesture().
 		MinimumDistance(0).
 		OnChanged(func(v ui.DragGestureValue) {
@@ -465,8 +458,8 @@ func buildAnnotationOverlay(active bool, rect [4]float64, onUpdate func([4]float
 		AllowsHitTesting(active)
 }
 
-// buildAnnotationBar constructs the floating bottom annotation composer bar.
-func buildAnnotationBar(active, dark bool, rect [4]float64, note *ui.State[string], onSend, onClear func()) ui.View {
+// Bar constructs the floating bottom annotation composer bar.
+func Bar(active, dark bool, rect [4]float64, note *ui.State[string], onSend, onClear func()) ui.View {
 	barBg := ui.ColorWhite.Opacity(0.96)
 	borderCol := ui.ColorGray.Opacity(0.28)
 	if dark {

@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/tmc/swiftpreview/internal/annotation"
 )
 
 type fakeCtlTarget struct {
@@ -291,9 +293,9 @@ func TestCtlGalleryTilesAndAnnotations(t *testing.T) {
 	}
 
 	// persisted JSON matches
-	onDisk, err := readAnnotationsFile(persistPath)
+	onDisk, err := annotation.Read(persistPath)
 	if err != nil {
-		t.Fatalf("readAnnotationsFile: %v", err)
+		t.Fatalf("annotation.Read: %v", err)
 	}
 	if len(onDisk) != 1 || onDisk[0].Note != "tighten legend padding" {
 		t.Fatalf("unexpected persisted annotations: %+v", onDisk)
@@ -307,9 +309,9 @@ func TestCtlGalleryTilesAndAnnotations(t *testing.T) {
 	if !resp.OK || len(resp.Annotations) != 0 {
 		t.Fatalf("expected empty annotations after clear, got %+v", resp)
 	}
-	onDisk, err = readAnnotationsFile(persistPath)
+	onDisk, err = annotation.Read(persistPath)
 	if err != nil {
-		t.Fatalf("readAnnotationsFile after clear: %v", err)
+		t.Fatalf("annotation.Read after clear: %v", err)
 	}
 	if len(onDisk) != 0 {
 		t.Fatalf("expected empty persisted file after clear, got %+v", onDisk)

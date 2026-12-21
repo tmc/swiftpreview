@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tmc/swiftpreview/internal/annotation"
+
 	ui "github.com/tmc/swiftui"
 	"github.com/tmc/swiftui/preview"
 )
@@ -192,7 +194,7 @@ type galleryWindow struct {
 	changedTiles     map[string]time.Time
 	cursors          map[string]GhostCursor
 	cursorTTL        time.Duration
-	annotations      *annotationStore
+	annotations      *annotation.Store
 	tilesPersistPath string
 	lastImgRect      [4]float64
 	refreshCh        chan struct{}
@@ -226,12 +228,15 @@ type galleryWindow struct {
 }
 
 func newGalleryWindow(dark bool, persistPath string) *galleryWindow {
+	if persistPath == "" {
+		persistPath = annotation.DefaultPath()
+	}
 	return &galleryWindow{
 		tiles:         make(map[string]GalleryTile),
 		changedTiles:  make(map[string]time.Time),
 		cursors:       make(map[string]GhostCursor),
 		cursorTTL:     defaultCursorTTL,
-		annotations:   newAnnotationStore(persistPath),
+		annotations:   annotation.New(persistPath),
 		bundles:       make(map[string]*preview.Bundle),
 		bundleErrs:    make(map[string]error),
 		bundleLoading: make(map[string]bool),
@@ -992,9 +997,9 @@ func (g *galleryWindow) submitAnnotation() {
 			if tile.PNGPath != "" && (rect[2] > 0 || rect[3] > 0) {
 				cropRect, cropScale := g.mapSelectionToImage(tile.PNGPath, rect)
 				ann.Rect = cropRect
-				cropDir := filepath.Dir(g.annotations.persistPath)
+				cropDir := filepath.Dir(g.annotations.Path)
 				cropPath := filepath.Join(cropDir, fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
-				if err := cropAnnotationPNG(tile.PNGPath, cropRect, cropScale, cropPath); err == nil {
+				if err := annotation.Crop(tile.PNGPath, cropRect, cropScale, cropPath); err == nil {
 					ann.CropPNGPath = cropPath
 				}
 			}
@@ -1237,7 +1242,7 @@ func (g *galleryWindow) ctlAnnotate(ann HumanAnnotation) (ctlResponse, error) {
 			}
 			if ann.CropPNGPath == "" && tile.PNGPath != "" && (ann.Rect[2] > 0 || ann.Rect[3] > 0) {
 				cropPath := filepath.Join(os.TempDir(), fmt.Sprintf("swiftpreview-crop-%d.png", time.Now().UnixNano()))
-				if err := cropAnnotationPNG(tile.PNGPath, ann.Rect, 2.0, cropPath); err == nil {
+				if err := annotation.Crop(tile.PNGPath, ann.Rect, 2.0, cropPath); err == nil {
 					ann.CropPNGPath = cropPath
 				}
 			}
@@ -2371,7 +2376,7 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, liveOn, annotateOn 
 		if len(cursors) > 0 {
 			contentView = contentView.OverlayAligned(buildGhostCursorsOverlay(cursors, imgW, imgH, imgRect), ui.AlignTopLeading)
 		}
-		overlay := buildAnnotationOverlay(annotateOn, rect, func(r [4]float64) {
+		overlay := annotation.Overlay(annotateOn, rect, func(r [4]float64) {
 			g.selRect.Set(r)
 		})
 		contentView = contentView.OverlayAligned(overlay, ui.AlignTopLeading)
@@ -2382,7 +2387,7 @@ func (g *galleryWindow) focusedTileView(t GalleryTile, dark, liveOn, annotateOn 
 		).FillSize()
 	}).FillSize()
 
-	bar := buildAnnotationBar(annotateOn, dark, rect, g.annotateNote, g.submitAnnotation, g.clearSelection)
+	bar := annotation.Bar(annotateOn, dark, rect, g.annotateNote, g.submitAnnotation, g.clearSelection)
 	stage = stage.OverlayAligned(bar, ui.AlignBottom)
 
 	return ui.VStack(
